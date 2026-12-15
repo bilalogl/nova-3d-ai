@@ -1,0 +1,4 @@
+flask>=3,<4
+requests>=2.32,<3
+gradio_client>=1.5,<3
+gunicorn>=23,<24
