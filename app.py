@@ -29,9 +29,9 @@ DOWNLOAD_LIMIT = 20 * 1024 * 1024        # Telegram botlarının indirme sınır
 WAIT = int(os.getenv('GENERATION_TIMEOUT', '900'))
 
 # ------------------------------------------------------------------ ayarlar
-settings = {'mode': 'Dokulu', 'quality': 'Orta', 'format': 'GLB', 'size': 'Oyun',
+settings = {'mode': 'Hızlı Dokulu', 'quality': 'Orta', 'format': 'GLB', 'size': 'Oyun',
             'rig': 'Kemiksiz', 'clip': 'Durağan'}
-ROWS = [('mode', ('Dokulu', 'Dokusuz')),
+ROWS = [('mode', ('Hızlı Dokulu', 'Dokulu', 'Dokusuz')),
         ('quality', ('Düşük', 'Orta', 'Yüksek')),
         ('format', ('GLB', 'OBJ', 'STL')),
         ('size', ('Mobil', 'Oyun', 'Orijinal')),
@@ -41,11 +41,16 @@ ROWS = [('mode', ('Dokulu', 'Dokusuz')),
 LABEL = {'mode': 'Tür', 'quality': 'Kalite', 'format': 'Biçim', 'size': 'Boyut', 'rig': 'Kemik', 'clip': 'Animasyon'}
 AGAIN, STATUS = 'Son modeli işle', 'Durum'
 
-# ------------------------------------------------------------- Hunyuan3D API
-# Uç nokta adları ve parametreler Space'in resmi gradio_app.py dosyasındaki adlardır.
+# ------------------------------------------------------------- üretim servisleri
+# Uç nokta adları ve parametreler Space'lerin kendi app dosyalarındaki adlardır.
+# "Hızlı Dokulu" TRELLIS kullanır: Hunyuan3D dokulu üretiminden çok daha az GPU süresi ayırır.
+HUNYUAN = os.getenv('HF_SPACE') or 'tencent/Hunyuan3D-2.1'
+FAST_SPACE = os.getenv('HF_FAST_SPACE') or 'trellis-community/TRELLIS'
 ENDPOINT = {'Dokulu': os.getenv('HF_TEXTURE_API_NAME') or '/generation_all',
-            'Dokusuz': os.getenv('HF_SHAPE_API_NAME') or '/shape_generation'}
+            'Dokusuz': os.getenv('HF_SHAPE_API_NAME') or '/shape_generation',
+            'Hızlı Dokulu': os.getenv('HF_FAST_API_NAME') or '/generate_and_extract_glb'}
 QUALITY = {'Düşük': (15, 128), 'Orta': (30, 256), 'Yüksek': (50, 384)}     # (steps, octree_resolution)
+FAST_QUALITY = {'Düşük': (8, 1024), 'Orta': (12, 1024), 'Yüksek': (25, 2048)}     # (adım, doku boyutu)
 
 
 def keyboard():
@@ -77,7 +82,7 @@ def redact(s):
     return re.sub(r'https?://\S+', '[URL]', s)[:1200]
 
 
-def explain(e):
+def explain(e, mode=''):
     """Hatayı kullanıcının anlayacağı Türkçe cümleye çevirir."""
     if isinstance(e, ModelError):
         return str(e)
@@ -85,14 +90,19 @@ def explain(e):
     low = text.lower()
     if 'quota' in low:
         left = re.search(r'try again in ([\d:]+)', low)
-        msg = 'GPU kotası doldu. ' + (f'Yenilenmesine kalan süre: {left.group(1)}.' if left else 'Kota yenilenince tekrar dene.')
+        need = re.search(r'(\d+)s requested vs\. (\d+)s left', low)
+        msg = f'GPU kotası yetmedi: bu üretim {need.group(1)} saniye istiyor, {need.group(2)} saniye kalmış. ' if need \
+            else 'GPU kotası doldu. '
+        msg += f'Yenilenmesine kalan süre: {left.group(1)}.' if left else 'Kota yenilenince tekrar dene.'
+        if need and int(need.group(2)) >= 90 and mode != 'Dokusuz':
+            msg += ' "Dokusuz" tür daha az süre ister, onu şimdi deneyebilirsin.'
         if not os.getenv('HF_TOKEN'):
             msg += ' HF_TOKEN tanımlı değil; Hugging Face hesabı anahtarı eklersen günlük kota artar.'
         return msg
     if isinstance(e, TimeoutError):
         return f'Üretim {WAIT // 60} dakikada bitmedi. GPU sırası yoğun olabilir, daha sonra tekrar dene.'
     if 'invalid state' in low or 'paused' in low:
-        return 'Hunyuan3D Space şu an kapalı ya da başlatılamıyor. Daha sonra tekrar dene.'
+        return 'Üretim servisi şu an kapalı ya da başlatılamıyor. Başka bir tür seç veya daha sonra tekrar dene.'
     if 'aborted' in low or 'time limit' in low:
         return 'GPU süresi yetmedi. Kaliteyi düşürüp tekrar dene.'
     if 'no gpu' in low or 'gpu is currently' in low:
@@ -120,34 +130,57 @@ def pick(result, mode):
     found = files_in(result)
     if not found:
         raise ModelError('Space model dosyası döndürmedi. Daha sonra tekrar dene.')
-    if mode == 'Dokulu':
+    if mode != 'Dokusuz':
         good = [p for p in found if 'textured' in Path(p).name.lower()] or \
                [p for p in found if p.lower().endswith('.glb')]
         return (good or found)[-1]
     return found[0]
 
 
-def generate(image, opts, folder):
-    client = Client(os.getenv('HF_SPACE') or 'tencent/Hunyuan3D-2.1', token=os.getenv('HF_TOKEN') or None,
-                    download_files=str(folder), verbose=False)
-    api = client.view_api(print_info=False, return_format='dict')['named_endpoints']
-    name = ENDPOINT[opts['mode']]
-    if name not in api:
-        raise ModelError(f"Space'te {name} uç noktası yok. Bulunanlar: " + ', '.join(list(api)[:8]))
-    steps, octree = QUALITY[opts['quality']]
-    values = {'image': handle_file(str(image)), 'mv_image_front': None, 'mv_image_back': None, 'mv_image_left': None,
-              'mv_image_right': None, 'steps': steps, 'guidance_scale': 5.0, 'seed': 1234,
-              'octree_resolution': octree, 'check_box_rembg': True, 'num_chunks': 8000, 'randomize_seed': True}
-    # İsteğe bağlı ince ayar, ör. HF_EXTRA_ARGS={"guidance_scale":7.5}
-    values.update(json.loads(os.getenv('HF_EXTRA_ARGS') or '{}'))
+def fit_args(params, values):
+    """Space hangi parametreleri istiyorsa yalnızca onları gönderir."""
     args = {}
-    for p in api[name]['parameters']:                   # Space hangi parametreleri istiyorsa yalnızca onlar
+    for p in params:
         key = p['parameter_name']
         if key in values:
             args[key] = values[key]
         elif not p.get('parameter_has_default'):
             args[key] = None
-    if not any(a is values['image'] for a in args.values()):
+    return args
+
+
+def generate(image, opts, folder):
+    fast = opts['mode'] == 'Hızlı Dokulu'
+    client = Client(FAST_SPACE if fast else HUNYUAN, token=os.getenv('HF_TOKEN') or None,
+                    download_files=str(folder), verbose=False)
+    api = client.view_api(print_info=False, return_format='dict')['named_endpoints']
+    name = ENDPOINT[opts['mode']]
+    if name not in api:
+        raise ModelError(f"Space'te {name} uç noktası yok. Bulunanlar: " + ', '.join(list(api)[:8]))
+    photo = handle_file(str(image))
+    if fast:
+        # Sayfa açılışında ve fotoğraf yüklenince çalışan iki adım; arka planı /preprocess_image siler.
+        if '/start_session' in api:
+            client.submit(api_name='/start_session').result(timeout=120)
+        if '/preprocess_image' in api:
+            first = api['/preprocess_image']['parameters'][0]['parameter_name']
+            done = client.submit(api_name='/preprocess_image', **{first: photo}).result(timeout=300)
+            done = done.get('path') if isinstance(done, dict) else done
+            photo = handle_file(str(done))
+        steps, texture = FAST_QUALITY[opts['quality']]
+        values = {'image': photo, 'multiimages': [], 'is_multiimage': False, 'seed': secrets.randbelow(2**31 - 1),
+                  'ss_guidance_strength': 7.5, 'ss_sampling_steps': steps, 'slat_guidance_strength': 3.0,
+                  'slat_sampling_steps': steps, 'multiimage_algo': 'stochastic', 'mesh_simplify': 0.95,
+                  'texture_size': texture}
+    else:
+        steps, octree = QUALITY[opts['quality']]
+        values = {'image': photo, 'mv_image_front': None, 'mv_image_back': None, 'mv_image_left': None,
+                  'mv_image_right': None, 'steps': steps, 'guidance_scale': 5.0, 'seed': 1234,
+                  'octree_resolution': octree, 'check_box_rembg': True, 'num_chunks': 8000, 'randomize_seed': True}
+        # İsteğe bağlı ince ayar, ör. HF_EXTRA_ARGS={"guidance_scale":7.5}
+        values.update(json.loads(os.getenv('HF_EXTRA_ARGS') or '{}'))
+    args = fit_args(api[name]['parameters'], values)
+    if not any(a is photo for a in args.values()):
         raise ModelError("Space'in API'si değişmiş: görsel parametresi bulunamadı.")
     job = client.submit(api_name=name, **args)
     try:
@@ -216,7 +249,7 @@ def process(chat, kind, file_id, suffix, opts):
             out_dir = tmp / 'cikti'
             out_dir.mkdir()
             out, notes = convert(source, out_dir, opts['format'], opts['size'], opts['rig'], opts['clip'])
-            if kind == 'image' and opts['mode'] == 'Dokulu' and 'Doku: yok' in notes:
+            if kind == 'image' and opts['mode'] != 'Dokusuz' and 'Doku: yok' in notes:
                 notes.append('Not: Space bu kez doku döndürmedi.')
             if out.stat().st_size > UPLOAD_LIMIT:
                 raise ModelError("Dosya Telegram'ın 50 MB sınırını aşıyor. Boyut olarak Oyun veya Mobil seçip "
@@ -228,7 +261,7 @@ def process(chat, kind, file_id, suffix, opts):
     except Exception as e:
         app.logger.error('Model hatası %s: %s', type(e).__name__, redact(str(e)))
         try:
-            send(chat, explain(e))
+            send(chat, explain(e, opts['mode']))
         except Exception as e2:
             app.logger.error('Bildirim gönderilemedi: %s', redact(str(e2)))
     finally:

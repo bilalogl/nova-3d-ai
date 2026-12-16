@@ -1,6 +1,6 @@
 # NOVA 3D AI V3
 
-Telegram'a gönderilen fotoğrafı Hunyuan3D-2.1 ile 3B modele çevirir; isteğe bağlı olarak kemik, animasyon ve optimizasyon ekler.
+Telegram'a gönderilen fotoğrafı Hunyuan3D-2.1 veya TRELLIS ile 3B modele çevirir; isteğe bağlı olarak kemik, animasyon ve optimizasyon ekler.
 
 ## Kurulum (V1 veya V2 üstüne)
 
@@ -21,6 +21,7 @@ Telegram webhook'u aynı kalır, yeniden kaydetmek gerekmez.
 | `BOT_TOKEN`, `OWNER_CHAT_ID`, `WEBHOOK_SECRET` | Zorunlu, mevcut değerleri koru |
 | `HF_TOKEN` | Çok önerilir: Hugging Face > Settings > Access Tokens, "Read" yetkisi yeter |
 | `HF_SPACE` | İsteğe bağlı, varsayılan `tencent/Hunyuan3D-2.1` |
+| `HF_FAST_SPACE` | İsteğe bağlı, varsayılan `trellis-community/TRELLIS` |
 | `HF_API_NAME`, `HF_ARGS_JSON`, `HF_SHAPE_ARGS_JSON` | Artık okunmuyor, silmesen de olur |
 | `HF_TEXTURE_API_NAME`, `HF_SHAPE_API_NAME` | Yalnızca Space uç nokta adını değiştirirse |
 | `HF_EXTRA_ARGS` | İsteğe bağlı ince ayar, ör. `{"guidance_scale": 7.5}` |
@@ -30,7 +31,10 @@ Gizli anahtarları GitHub'a yükleme.
 
 ## Menü
 
-- **Dokulu / Dokusuz**, **Düşük / Orta / Yüksek**, **GLB / OBJ / STL**
+- **Hızlı Dokulu:** TRELLIS ile dokulu model, günlük kotayı daha az kullanır (varsayılan)
+- **Dokulu:** Hunyuan3D-2.1 ile dokulu model, tek üretim için 270 saniye GPU hakkı ister
+- **Dokusuz:** Hunyuan3D-2.1 ile yalnızca şekil
+- **Düşük / Orta / Yüksek**, **GLB / OBJ / STL**
 - **Boyut:** Mobil (10 bin üçgen, 1024 px doku), Oyun (30 bin, 2048 px), Orijinal
 - **Kemik:** Kemiksiz, İnsan (21 kemik, Mixamo düzeninde adlar), Nesne (2 kemik)
 - **Animasyon:** İnsan için Bekleme, Yürüme, Koşma, El sallama, Zıplama, Dans; nesne için Dönme, Süzülme, Zıplama. Hepsi aynı GLB'nin içindedir, seçtiğin ilk sırada gelir.
@@ -41,7 +45,7 @@ Gizli anahtarları GitHub'a yükleme.
 
 - Kemik ve animasyon yalnızca GLB biçiminde taşınır. Dokulu OBJ, resmiyle birlikte ZIP olarak gelir. STL doku taşımaz.
 - İnsan iskeleti ayakta duran, iki kollu ve iki bacaklı karakterler içindir. En iyi sonuç kolları gövdeden ayrı, boydan bir fotoğrafla alınır. Kollar gövdeye kaynamışsa gövdeyle birlikte hareket eder. Karakter algılanmazsa nesne iskeleti kullanılır. Dört ayaklı hayvan iskeleti yoktur.
-- Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika, PRO 40 dakika. Space dokulu üretim için 3 dakikaya kadar yer ayırır.
+- Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika, PRO 40 dakika. Dokulu tür 270 saniye hak istediği için ücretsiz hesapla günde bir kez çalışır.
 - Ayarlar bellekte tutulur, yeniden başlatmada sıfırlanır.
 
 ## Test durumu
