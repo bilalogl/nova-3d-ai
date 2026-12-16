@@ -1,7 +1,6 @@
 """NOVA 3D AI V3 - Telegram botu: fotoğraf -> 3B model -> kemik, animasyon, optimizasyon."""
 import ctypes
 import gc
-import json
 import logging
 import os
 import re
@@ -14,8 +13,8 @@ from pathlib import Path
 
 import requests
 from flask import Flask, abort, request
-from gradio_client import Client, handle_file
 
+from engines import ALIASES, ENGINES, MODEL_EXT, WAIT, generate
 from model_tools import HUMAN_CLIPS, OBJECT_CLIPS, ModelError, convert
 
 app = Flask(__name__)
@@ -23,15 +22,14 @@ app.logger.setLevel(logging.INFO)
 lock = threading.Lock()
 seen = deque(maxlen=200)                 # Telegram aynı güncellemeyi tekrar gönderebilir
 LAST = Path(tempfile.gettempdir()) / 'nova_son_model'
-MODEL_EXT = ('.glb', '.obj', '.stl', '.ply')
 UPLOAD_LIMIT = 50 * 1024 * 1024          # Telegram botlarının gönderme sınırı
 DOWNLOAD_LIMIT = 20 * 1024 * 1024        # Telegram botlarının indirme sınırı
-WAIT = int(os.getenv('GENERATION_TIMEOUT', '900'))
 
 # ------------------------------------------------------------------ ayarlar
-settings = {'mode': 'Hızlı Dokulu', 'quality': 'Orta', 'format': 'GLB', 'size': 'Oyun',
+settings = {'mode': 'TRELLIS', 'quality': 'Orta', 'format': 'GLB', 'size': 'Oyun',
             'rig': 'Kemiksiz', 'clip': 'Durağan'}
-ROWS = [('mode', ('Hızlı Dokulu', 'Dokulu', 'Dokusuz')),
+MODES = tuple(ENGINES)
+ROWS = [('mode', MODES[:3]), ('mode', MODES[3:]),
         ('quality', ('Düşük', 'Orta', 'Yüksek')),
         ('format', ('GLB', 'OBJ', 'STL')),
         ('size', ('Mobil', 'Oyun', 'Orijinal')),
@@ -40,17 +38,6 @@ ROWS = [('mode', ('Hızlı Dokulu', 'Dokulu', 'Dokusuz')),
         ('clip', ('El sallama', 'Zıplama', 'Dans', 'Dönme'))]
 LABEL = {'mode': 'Tür', 'quality': 'Kalite', 'format': 'Biçim', 'size': 'Boyut', 'rig': 'Kemik', 'clip': 'Animasyon'}
 AGAIN, STATUS = 'Son modeli işle', 'Durum'
-
-# ------------------------------------------------------------- üretim servisleri
-# Uç nokta adları ve parametreler Space'lerin kendi app dosyalarındaki adlardır.
-# "Hızlı Dokulu" TRELLIS kullanır: Hunyuan3D dokulu üretiminden çok daha az GPU süresi ayırır.
-HUNYUAN = os.getenv('HF_SPACE') or 'tencent/Hunyuan3D-2.1'
-FAST_SPACE = os.getenv('HF_FAST_SPACE') or 'trellis-community/TRELLIS'
-ENDPOINT = {'Dokulu': os.getenv('HF_TEXTURE_API_NAME') or '/generation_all',
-            'Dokusuz': os.getenv('HF_SHAPE_API_NAME') or '/shape_generation',
-            'Hızlı Dokulu': os.getenv('HF_FAST_API_NAME') or '/generate_and_extract_glb'}
-QUALITY = {'Düşük': (15, 128), 'Orta': (30, 256), 'Yüksek': (50, 384)}     # (steps, octree_resolution)
-FAST_QUALITY = {'Düşük': (8, 1024), 'Orta': (12, 1024), 'Yüksek': (25, 2048)}     # (adım, doku boyutu)
 
 
 def keyboard():
@@ -94,8 +81,8 @@ def explain(e, mode=''):
         msg = f'GPU kotası yetmedi: bu üretim {need.group(1)} saniye istiyor, {need.group(2)} saniye kalmış. ' if need \
             else 'GPU kotası doldu. '
         msg += f'Yenilenmesine kalan süre: {left.group(1)}.' if left else 'Kota yenilenince tekrar dene.'
-        if need and int(need.group(2)) >= 90 and mode != 'Dokusuz':
-            msg += ' "Dokusuz" tür daha az süre ister, onu şimdi deneyebilirsin.'
+        if need and int(need.group(2)) >= 90 and mode not in ('Dokusuz', 'Hunyuan Mini'):
+            msg += ' "Hunyuan Mini" ve "Dokusuz" daha az süre ister, onları şimdi deneyebilirsin.'
         if not os.getenv('HF_TOKEN'):
             msg += ' HF_TOKEN tanımlı değil; Hugging Face hesabı anahtarı eklersen günlük kota artar.'
         return msg
@@ -110,85 +97,11 @@ def explain(e, mode=''):
     if '401' in low or 'unauthorized' in low or 'invalid user token' in low:
         return 'HF_TOKEN geçersiz görünüyor. Render ayarlarından yenile.'
     if 'upstream gradio app' in low:
-        return 'Space içinde hata oluştu ve ayrıntı vermiyor. Düşük kaliteyle ya da başka fotoğrafla dene.'
+        return 'Serviste hata oluştu, ayrıntı vermiyor. Menüden başka bir tür seçip tekrar dene.'
     return 'Model üretilemedi: ' + text[:400]
 
 
 # ------------------------------------------------------------------- üretim
-
-def files_in(v):
-    """Yanıtın içindeki model dosyalarını sırasıyla bulur."""
-    if isinstance(v, (str, Path)):
-        return [str(v)] if str(v).lower().endswith(MODEL_EXT) and Path(v).is_file() else []
-    if isinstance(v, dict):
-        v = list(v.values())
-    return [p for x in v for p in files_in(x)] if isinstance(v, (list, tuple)) else []
-
-
-def pick(result, mode):
-    """/generation_all önce dokusuz, sonra dokulu dosyayı döndürür; doğru olanı seçer."""
-    found = files_in(result)
-    if not found:
-        raise ModelError('Space model dosyası döndürmedi. Daha sonra tekrar dene.')
-    if mode != 'Dokusuz':
-        good = [p for p in found if 'textured' in Path(p).name.lower()] or \
-               [p for p in found if p.lower().endswith('.glb')]
-        return (good or found)[-1]
-    return found[0]
-
-
-def fit_args(params, values):
-    """Space hangi parametreleri istiyorsa yalnızca onları gönderir."""
-    args = {}
-    for p in params:
-        key = p['parameter_name']
-        if key in values:
-            args[key] = values[key]
-        elif not p.get('parameter_has_default'):
-            args[key] = None
-    return args
-
-
-def generate(image, opts, folder):
-    fast = opts['mode'] == 'Hızlı Dokulu'
-    client = Client(FAST_SPACE if fast else HUNYUAN, token=os.getenv('HF_TOKEN') or None,
-                    download_files=str(folder), verbose=False)
-    api = client.view_api(print_info=False, return_format='dict')['named_endpoints']
-    name = ENDPOINT[opts['mode']]
-    if name not in api:
-        raise ModelError(f"Space'te {name} uç noktası yok. Bulunanlar: " + ', '.join(list(api)[:8]))
-    photo = handle_file(str(image))
-    if fast:
-        # Sayfa açılışında ve fotoğraf yüklenince çalışan iki adım; arka planı /preprocess_image siler.
-        if '/start_session' in api:
-            client.submit(api_name='/start_session').result(timeout=120)
-        if '/preprocess_image' in api:
-            first = api['/preprocess_image']['parameters'][0]['parameter_name']
-            done = client.submit(api_name='/preprocess_image', **{first: photo}).result(timeout=300)
-            done = done.get('path') if isinstance(done, dict) else done
-            photo = handle_file(str(done))
-        steps, texture = FAST_QUALITY[opts['quality']]
-        values = {'image': photo, 'multiimages': [], 'is_multiimage': False, 'seed': secrets.randbelow(2**31 - 1),
-                  'ss_guidance_strength': 7.5, 'ss_sampling_steps': steps, 'slat_guidance_strength': 3.0,
-                  'slat_sampling_steps': steps, 'multiimage_algo': 'stochastic', 'mesh_simplify': 0.95,
-                  'texture_size': texture}
-    else:
-        steps, octree = QUALITY[opts['quality']]
-        values = {'image': photo, 'mv_image_front': None, 'mv_image_back': None, 'mv_image_left': None,
-                  'mv_image_right': None, 'steps': steps, 'guidance_scale': 5.0, 'seed': 1234,
-                  'octree_resolution': octree, 'check_box_rembg': True, 'num_chunks': 8000, 'randomize_seed': True}
-        # İsteğe bağlı ince ayar, ör. HF_EXTRA_ARGS={"guidance_scale":7.5}
-        values.update(json.loads(os.getenv('HF_EXTRA_ARGS') or '{}'))
-    args = fit_args(api[name]['parameters'], values)
-    if not any(a is photo for a in args.values()):
-        raise ModelError("Space'in API'si değişmiş: görsel parametresi bulunamadı.")
-    job = client.submit(api_name=name, **args)
-    try:
-        return pick(job.result(timeout=WAIT), opts['mode'])
-    except TimeoutError:
-        job.cancel()
-        raise
-
 
 def prepare_image(data, path):
     import io
@@ -233,9 +146,9 @@ def process(chat, kind, file_id, suffix, opts):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             if kind == 'image':
-                send(chat, f"Fotoğraf alındı. {opts['mode']} model hazırlanıyor, birkaç dakika sürebilir.")
+                send(chat, f"Fotoğraf alındı. {opts['mode']} ile model hazırlanıyor, birkaç dakika sürebilir.")
                 image = prepare_image(download(file_id), tmp / 'foto.png')
-                source = remember(generate(image, opts, tmp))
+                source = remember(generate(image, opts['mode'], opts['quality'], tmp))
             elif kind == 'model':
                 send(chat, 'Model dosyası alındı, işleniyor. GPU kullanılmıyor.')
                 raw = tmp / ('gelen' + suffix)
@@ -249,8 +162,8 @@ def process(chat, kind, file_id, suffix, opts):
             out_dir = tmp / 'cikti'
             out_dir.mkdir()
             out, notes = convert(source, out_dir, opts['format'], opts['size'], opts['rig'], opts['clip'])
-            if kind == 'image' and opts['mode'] != 'Dokusuz' and 'Doku: yok' in notes:
-                notes.append('Not: Space bu kez doku döndürmedi.')
+            if kind == 'image' and ENGINES[opts['mode']][2] and 'Doku: yok' in notes:
+                notes.append('Not: Servis bu kez doku döndürmedi.')
             if out.stat().st_size > UPLOAD_LIMIT:
                 raise ModelError("Dosya Telegram'ın 50 MB sınırını aşıyor. Boyut olarak Oyun veya Mobil seçip "
                                  f'"{AGAIN}" düğmesine bas.')
@@ -299,7 +212,8 @@ def choose(key, text):
     if settings['rig'] != 'Kemiksiz' and settings['format'] != 'GLB':
         change('format', 'GLB')
         extra.append('kemik ve animasyon yalnızca GLB içinde taşınır')
-    return f'Seçildi: {text}' + (f"\nUyum için değişti: {', '.join(extra)}." if extra else '')
+    about = f'\n{ENGINES[text][3]}' if key == 'mode' else ''
+    return f'Seçildi: {text}{about}' + (f"\nUyum için değişti: {', '.join(extra)}." if extra else '')
 
 
 def status():
@@ -315,6 +229,7 @@ def status():
 
 def handle(msg, chat):
     text = msg.get('text', '').replace('✅', '').strip()
+    text = ALIASES.get(text, text)
     for key, names in ROWS:
         if text in names:
             return send(chat, choose(key, text), True)

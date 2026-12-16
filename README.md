@@ -4,8 +4,8 @@ Telegram'a gönderilen fotoğrafı Hunyuan3D-2.1 veya TRELLIS ile 3B modele çev
 
 ## Kurulum (V1 veya V2 üstüne)
 
-1. Bu ZIP'i aç. İçinde 4 dosya var: `app.py`, `model_tools.py`, `requirements.txt`, `README.md`.
-2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 4 dosyayı birden seç, **Commit changes** de. `model_tools.py` yeni dosyadır; eksik kalırsa bot açılmaz.
+1. Bu ZIP'i aç. İçinde 5 dosya var: `app.py`, `engines.py`, `model_tools.py`, `requirements.txt`, `README.md`.
+2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 5 dosyayı birden seç, **Commit changes** de. `engines.py` veya `model_tools.py` eksik kalırsa bot açılmaz.
 3. Render otomatik dağıtım yapmıyorsa **Manual Deploy > Deploy latest commit** seç.
 4. Telegram'da `/start` yaz. Başlıkta "NOVA 3D AI V3" görünmeli.
 
@@ -23,17 +23,24 @@ Telegram webhook'u aynı kalır, yeniden kaydetmek gerekmez.
 | `HF_SPACE` | İsteğe bağlı, varsayılan `tencent/Hunyuan3D-2.1` |
 | `HF_FAST_SPACE` | İsteğe bağlı, varsayılan `trellis-community/TRELLIS` |
 | `HF_API_NAME`, `HF_ARGS_JSON`, `HF_SHAPE_ARGS_JSON` | Artık okunmuyor, silmesen de olur |
-| `HF_TEXTURE_API_NAME`, `HF_SHAPE_API_NAME` | Yalnızca Space uç nokta adını değiştirirse |
-| `HF_EXTRA_ARGS` | İsteğe bağlı ince ayar, ör. `{"guidance_scale": 7.5}` |
+| `HF_EXTRA_ARGS` | Hunyuan türleri için ince ayar, ör. `{"guidance_scale": 7.5}` |
 | `MAX_FACES` | "Orijinal" boyutta üst sınır, varsayılan 300000 (512 MB bellek için) |
 
 Gizli anahtarları GitHub'a yükleme.
 
 ## Menü
 
-- **Hızlı Dokulu:** TRELLIS ile dokulu model, günlük kotayı daha az kullanır (varsayılan)
-- **Dokulu:** Hunyuan3D-2.1 ile dokulu model, tek üretim için 270 saniye GPU hakkı ister
-- **Dokusuz:** Hunyuan3D-2.1 ile yalnızca şekil
+- **Tür** (fotoğraftan modeli üreten servis):
+
+| Düğme | Doku | Space'in ayırdığı GPU süresi | Ne için |
+|---|---|---|---|
+| TRELLIS | Var | 120 sn | Varsayılan, kalite ve kota dengeli |
+| Hunyuan 2.0 | Var | 90 sn | 2.1'den az kota |
+| Hunyuan 2.1 | Var | 180 sn (kotadan 270 sn hak ister) | En ayrıntılı, ücretsiz hesapla günde bir |
+| TripoSG | Var | 60 + 90 + 120 sn, üç adım | Ayrı şekil ve doku adımı |
+| Hunyuan Mini | Var | 60 sn | En hızlı deneme |
+| Dokusuz | Yok | 60 sn | Yalnızca şekil, 3B baskı |
+
 - **Düşük / Orta / Yüksek**, **GLB / OBJ / STL**
 - **Boyut:** Mobil (10 bin üçgen, 1024 px doku), Oyun (30 bin, 2048 px), Orijinal
 - **Kemik:** Kemiksiz, İnsan (21 kemik, Mixamo düzeninde adlar), Nesne (2 kemik)
@@ -45,9 +52,9 @@ Gizli anahtarları GitHub'a yükleme.
 
 - Kemik ve animasyon yalnızca GLB biçiminde taşınır. Dokulu OBJ, resmiyle birlikte ZIP olarak gelir. STL doku taşımaz.
 - İnsan iskeleti ayakta duran, iki kollu ve iki bacaklı karakterler içindir. En iyi sonuç kolları gövdeden ayrı, boydan bir fotoğrafla alınır. Kollar gövdeye kaynamışsa gövdeyle birlikte hareket eder. Karakter algılanmazsa nesne iskeleti kullanılır. Dört ayaklı hayvan iskeleti yoktur.
-- Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika, PRO 40 dakika. Dokulu tür 270 saniye hak istediği için ücretsiz hesapla günde bir kez çalışır.
+- Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika, PRO 40 dakika. Kota bütün türler için ortaktır.
 - Ayarlar bellekte tutulur, yeniden başlatmada sıfırlanır.
 
 ## Test durumu
 
-Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Gerçek GPU ile üretim ve Render üzerinde çalışma henüz denenmedi.
+Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Render üzerinde çalışıyor. Servislerin gerçek GPU ile üretimi henüz doğrulanmadı.
