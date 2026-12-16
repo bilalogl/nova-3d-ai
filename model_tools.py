@@ -17,7 +17,7 @@ import numpy as np
 SIZES = {'Mobil': (10_000, 1024), 'Oyun': (30_000, 2048), 'Orijinal': (None, None)}
 # 'Orijinal' seçiliyken bile aşılmayan sınır: 512 MB bellekli sunucu bundan büyük modeli işleyemez.
 MAX_FACES = int(os.getenv('MAX_FACES', '300000'))
-HUMAN_CLIPS = ('Bekleme', 'Yürüme', 'Koşma', 'El sallama', 'Zıplama', 'Dans')
+HUMAN_CLIPS = ('Bekleme', 'Yürüme', 'Koşma', 'El sallama', 'Parmaklar', 'Zıplama', 'Dans')
 OBJECT_CLIPS = ('Dönme', 'Süzülme', 'Zıplama')
 FPS = 24
 
@@ -363,7 +363,7 @@ def _surface_samples(v, f, step):
 class Solid:
     """Modelin dolu voksel hâli ve içinden geçen en kısa yol çizgesi."""
 
-    def __init__(self, v, f, res=128, limit=90_000):
+    def __init__(self, v, f, res=128, limit=90_000, open_end=False):
         from scipy import ndimage
         lo, hi = v.min(0), v.max(0)
         while True:
@@ -379,7 +379,7 @@ class Solid:
             ya = np.stack([ndimage.binary_fill_holes(g[:, k]) for k in range(shape[1])], 1)
             za = np.stack([ndimage.binary_fill_holes(g[:, :, k]) for k in range(shape[2])], 2)
             xa = np.stack([ndimage.binary_fill_holes(g[k]) for k in range(shape[0])], 0)
-            g |= (ya.astype(np.int8) + za + xa) >= 2
+            g |= ya if open_end else (ya.astype(np.int8) + za + xa) >= 2
             if g.sum() <= limit or res <= 24:
                 break
             res = max(24, int(res * min(0.9, (limit / g.sum()) ** (1 / 3))))
@@ -616,7 +616,7 @@ def _find_human(s):
         d = -np.array([np.clip(ax, -0.6, 0.6), 1.0, np.clip(az, -0.6, 0.6)])
         return mid, d / np.linalg.norm(d)
     fits = {side: None if side in arms else fit_arm(side) for side in (1, -1)}
-    template = []
+    template, fitted = [], []
     for side, name in ((int(facing), 'Left'), (-int(facing), 'Right')):
         src = arms.get(side)
         mirror = False
@@ -640,6 +640,7 @@ def _find_human(s):
             other = fits[side] is None
             mid, d = fits[-side if other else side]
             on = -side if other else side               # other: karşı kolun yansıması
+            fitted.append(name)
             root = mid + d * ((sh_y - mid[1]) / d[1])
             root[0] = cx + on * np.clip(abs(root[0] - cx), 0.5 * half_w, 0.2 * H)
             arm = arms[-side]['base'] + 0.08 * H if -side in arms else arm_len
@@ -681,7 +682,7 @@ def _find_human(s):
                       n + 'Hand': J[n + 'Tip'], n + 'UpLeg': J[n + 'Leg'], n + 'Leg': J[n + 'Foot'],
                       n + 'Foot': J[n + 'ToeBase'], n + 'ToeBase': J[n + 'ToeTip']})
     info = dict(H=H, y0=y0, facing=facing, half_w=half_w, crotch=crotch, neck=neck, legs_apart=legs_apart,
-                arms=len(arms), template=template, neck_found=neck_found)
+                arms=len(arms), template=template, neck_found=neck_found, fitted=fitted)
     return Rig(names, [None if q is None else names.index(q) for _, q in HUMAN_BONES],
                np.array([J[b] for b in names]), np.array([tails[b] for b in names]), 'İnsan', info=info)
 
@@ -702,6 +703,27 @@ def _bind(parts, s, rig):
     # iki bacak) arasındaki yollar kesilir; ağırlık birinden ötekine yalnızca omuzdan geçer.
     info = rig.info
     z, gate = _zones(s, rig, segs)
+    for side in info['fitted']:                         # kesitlerden uydurulan kolun gerçek boyunu ölç
+        mine = z == (1 if side == 'Left' else 2)
+        if side in info['template'] or not mine.any():
+            continue
+        arm, fore, hand = (rig.names.index(side + q) for q in ('Arm', 'ForeArm', 'Hand'))
+        a, old = rig.joints[arm], rig.tails[hand] - rig.joints[arm]
+        u = old / np.linalg.norm(old)
+        t = (s.pos - a) @ u
+        size = float(t[mine].max())
+        if not 0.6 < size / np.linalg.norm(old) < 1.3:
+            continue
+
+        def at(k):
+            m = mine & (np.abs(t - k * size) < 2 * s.h)
+            return s.pos[m].mean(0) if m.any() else a + u * k * size
+        elbow, wrist, tip = at(0.42), at(0.755), at(0.985)
+        rig.joints[fore], rig.joints[hand], rig.tails[hand] = elbow, wrist, tip
+        rig.tails[arm], rig.tails[fore] = elbow, wrist
+        for b in (arm, fore, hand):
+            k = max(2, int(np.ceil(np.linalg.norm(rig.tails[b] - rig.joints[b]) / (s.h * 0.5))))
+            segs[b] = rig.joints[b] + (rig.tails[b] - rig.joints[b]) * np.linspace(0.04, 0.96, k)[:, None]
     crotch_y = info['y0'] + info['crotch'] * info['H']
 
     def apart(a, b, ga, gb, y):
@@ -868,12 +890,293 @@ def _tear(p, weld, vw, zone, gate, apart):
     return weld, vw
 
 
+# ------------------------------------------------------------ el kemikleri
+
+FINGERS = ('Thumb', 'Index', 'Middle', 'Ring', 'Pinky')
+
+
+def _hand_tips(s, D):
+    """Bilekten uzaklık alanının kalıcı tepeleri: ayrı duran parmak uçları.
+
+    Eşik uçtan bileğe inerken yeni çıkan parça yeni uçtur; iki parça birleşince kısa olan sona erer.
+    Her uç: peak (uç uzaklığı), merge (birleşme uzaklığı), vox (vokselleri), joins (ona katılan uçlar).
+    """
+    from scipy import ndimage
+    top, grid = D.max(), np.zeros(s.grid.shape)
+    live, done = {}, []
+
+    def finish(q, t):
+        birth, vox, joins = live.pop(q)
+        if birth - t < 0.11 * top or vox.sum() < 12:
+            return None
+        for other in joins:
+            vox = vox & ~other['vox']
+        done.append(dict(peak=birth, merge=t, vox=vox, joins=joins))
+        return done[-1]
+    for t in np.arange(top, 0.02 * top, -max(s.h * 0.8, top / 60)):
+        on = D >= t
+        grid[:] = 0
+        grid[tuple(s.ijk[on].T)] = 1
+        lab = ndimage.label(grid, np.ones((3, 3, 3)))[0][tuple(s.ijk.T)]
+        groups = {}
+        for tip in live:
+            groups.setdefault(lab[tip], []).append(tip)
+        for tips in groups.values():
+            tips.sort(key=lambda q: -live[q][0])
+            for q in tips[1:]:
+                gone = finish(q, t)
+                if gone:
+                    live[tips[0]][2].append(gone)
+        for q in live:
+            live[q][1] = lab == lab[q]
+        for c in range(1, lab.max() + 1):
+            if c not in groups:
+                m = np.flatnonzero(lab == c)
+                live[m[np.argmax(D[m])]] = [D[m].max(), lab == c, []]
+    for q in sorted(live, key=lambda q: -live[q][0]):
+        finish(q, 0.0)
+    return sorted(done, key=lambda q: -q['peak'])
+
+
+def _finger_plan(parts, rig, side):
+    """Bir elin parmak zincirlerini ve köşe paylarını hesaplar; el ayırt edilemezse None."""
+    from scipy.spatial import cKDTree
+    ix = rig.names.index
+    H, hand = rig.info['H'], ix(side + 'Hand')
+    wrist, tip = rig.joints[hand], rig.tails[hand]
+    L = float(np.linalg.norm(tip - wrist))
+    if L < 0.045 * H:
+        return None
+    d = (tip - wrist) / L
+    facing = np.array([0, 0, rig.info['facing']])
+    a = np.cross(d, facing)
+    a /= np.linalg.norm(a) or 1
+    B = np.stack([a, d, np.cross(a, d)])                # yerel eksenler: Y = bilekten parmak ucuna
+    vs, fs, off = [], [], 0
+    for p, (j, w) in zip(parts, rig.weights):
+        own = (w * np.isin(j, (hand, ix(side + 'ForeArm')))).sum(1) > 0.5
+        q = (p.v - wrist) @ B.T
+        own &= (q[:, 1] > -0.35 * L) & (np.abs(q[:, 0]) < 1.2 * L) & (np.abs(q[:, 2]) < 1.2 * L)
+        vs.append(q)
+        fs.append(p.f[own[p.f].all(1)] + off)
+        off += len(q)
+    q, f = np.concatenate(vs), np.concatenate(fs)
+    if len(f) < 60:
+        return None
+    used = np.unique(f)
+    s = Solid(q[used], np.searchsorted(used, f), res=56, limit=40_000, open_end=True)
+    P = s.pos
+    start = np.flatnonzero(np.abs(P[:, 1]) < 1.5 * s.h)
+    if len(start) < 4:
+        return None
+    body = s.subgraph(P[:, 1] > -1.5 * s.h)
+    D = s.distance(start, body)
+    D[~np.isfinite(D) | (P[:, 1] < -1.5 * s.h)] = 0
+    top = D.max()
+    if top < 0.5 * L:
+        return None
+    blobs = _hand_tips(s, D)
+    if not blobs:
+        return None
+    thumb, trunk = None, max(blobs, key=lambda b: (b['merge'] <= 0, b['peak']))    # trunk: avuca kadar inen parça
+    if len(blobs) > 1:                                  # başparmak: bileğe en yakın yerde ayrılan kısa uç
+        k = min((n for n in range(len(blobs)) if blobs[n] is not trunk), key=lambda n: blobs[n]['merge'])
+        if blobs[k]['merge'] < 0.55 * top and blobs[k]['peak'] < 0.92 * top:
+            thumb = blobs.pop(k)
+    blobs = blobs[:4]
+    for b in blobs:                                     # komşu parmaktan ayrıldığı uzaklık
+        own = [o['merge'] for o in b['joins'] if o is not thumb and any(o is x for x in blobs)]
+        b['split'] = max([0.0 if b is trunk else b['merge']] + own)
+    tv = thumb['vox'] if thumb is not None else np.zeros(len(P), bool)
+    rest = np.any([b['vox'] for b in blobs], axis=0) & ~tv
+
+    def slab(mask, level):
+        for w in (0.05, 0.1, 0.2):
+            m = mask & (np.abs(D - level) < w * top)
+            if m.sum() >= 3:
+                return m
+        return mask
+    # Avucun yan ekseni: parmakların yan yana dizildiği yön.
+    base_d = 0.5 * top
+    m = slab((D > 0.4 * top) & ~tv, 0.62 * top)
+    c = P[m] - P[m].mean(0)
+    c[:, 1] = 0
+    lat = np.linalg.svd(c, full_matrices=False)[2][0]
+    centre = P[m].mean(0)
+    toward = (P[tv].mean(0) - centre) if thumb is not None else np.array([0, 0, 0.0])
+    pref = toward @ lat if thumb is not None and abs(toward @ lat) > 0.04 * L else (B @ facing) @ lat
+    if pref < 0:
+        lat = -lat                                      # +lat başparmak (işaret parmağı) tarafı
+
+    # Avuç içi yönü: parmak uçlarının kıvrıldığı taraf, yoksa başparmak, yoksa anatomik duruş.
+    def across(x):
+        x = np.array([x[0], 0.0, x[2]])
+        return x - lat * (x @ lat)
+    end = P[slab(rest, 0.95 * top)].mean(0)
+    palm0 = P[slab((D > 0) & ~tv, 0.15 * top)].mean(0)
+    knuckle = P[m].mean(0)
+    bend = across(end - knuckle - (knuckle - palm0) * ((end - knuckle)[1] / max((knuckle - palm0)[1], 0.1 * L)))
+    anatomic = across(B @ (np.cross(facing, d) * (-1 if side == 'Left' else 1)))
+    palm = bend if np.linalg.norm(bend) > 0.06 * L else across(toward) if np.linalg.norm(across(toward)) > 0.06 * L else anatomic
+    if np.linalg.norm(palm) < 1e-6:
+        return None
+    palm /= np.linalg.norm(palm)
+
+    # Uçları parmaklara dağıt: 3-4 ayrı uç varsa her biri bir parmak, bitişikse genişliğe göre böl.
+    def outer(b):
+        m = b['vox'] & (D > max(b['split'] + 0.03 * top, 0.5 * top))
+        return m if m.sum() >= 3 else b['vox']
+    blobs.sort(key=lambda b: -(P[outer(b)].mean(0) @ lat))
+    wide = np.array([np.ptp(np.percentile(P[outer(b)] @ lat, (3, 97))) + s.h for b in blobs])
+    if len(blobs) >= 3:
+        counts = np.maximum(1, np.round(wide / np.median(wide) - 0.1)).astype(int)
+        while counts.sum() > 4:
+            counts[np.argmax(counts)] -= 1
+    else:
+        counts = np.maximum(1, np.round(4 * wide / wide.sum())).astype(int)
+        counts[np.argmax(counts)] += 4 - counts.sum()
+    names = iter(FINGERS[1:])
+    chains = []                                         # her parmak: ad, parça, eklem uzaklıkları ve yerleri
+    for blob, n in zip(blobs, counts):
+        peak, merge = blob['peak'], blob['split']
+        single = len(blobs) == 1
+        vox = blob['vox'] & ~tv if single else blob['vox'] & (D >= merge)
+        near_blob = vox & (D > 0.3 * top) if single else vox
+        web = thumb['merge'] + 0.05 * top if thumb is not None else 0.0     # başparmak kökünün üstünde kal
+        root = float(np.clip(web, base_d, 0.62 * top)) if single \
+            else float(np.clip(merge - 0.08 * top, 0.42 * top, 0.62 * top))
+        levels = root + (peak - root) * np.array([0.0, 0.45, 0.74, 0.985])
+        pts = np.zeros((n, 4, 3))
+        for k, lv in enumerate(levels):
+            sl = slab(near_blob, max(lv, merge + 0.02 * top) if not single else lv)
+            x = P[sl] @ lat
+            edge = np.quantile(x, np.linspace(0, 1, n + 1))[::-1]
+            for i in range(n):
+                g = sl.copy()
+                g[sl] = (x <= edge[i] + 1e-9) & (x >= edge[i + 1] - 1e-9)
+                pts[i, k] = P[g if g.any() else sl].mean(0)
+        if not single and levels[0] < merge + 0.04 * top:   # kök avuç içinde: parmağın kendi doğrultusunu uzat
+            near_root, mid_lv = merge + 0.04 * top, 0.5 * (merge + peak)
+            p0, p1 = P[slab(vox, near_root)].mean(0), P[slab(vox, mid_lv)].mean(0)
+            back = (p0 - p1) / max(mid_lv - near_root, 1e-9)
+            back = 0.5 * back + 0.5 * (palm0 - knuckle) / max(np.linalg.norm(palm0 - knuckle), 1e-9)
+            for k in range(3):
+                if levels[k] < near_root:
+                    pts[:, k] += p0 + back * (near_root - levels[k]) - pts[:, k].mean(0)
+        group = [next(names) for _ in range(n)]
+        mid = (pts[:, 1] @ lat)
+        for i, nm in enumerate(group):
+            chains.append(dict(name=nm, vox=vox, near=near_blob, levels=levels, pts=pts[i], mids=mid, i=i))
+    if thumb is not None:
+        peak, merge, vox = thumb['peak'], thumb['merge'], thumb['vox']
+        root = max(merge - 0.10 * top, 0.12 * top)
+        levels = root + (peak - root) * np.array([0.0, 0.4, 0.72, 0.985])
+        pts = np.array([P[slab(vox, max(lv, merge))].mean(0) for lv in levels])
+        pts[0] += (palm0 - pts[0]) * 0.25
+        chains.insert(0, dict(name='Thumb', vox=vox, near=vox, levels=levels, pts=pts, mids=np.array([0.0]), i=0))
+
+    # Köşe payları: boy ekseninde eklemler arası, bitişik parmaklarda yan eksende komşular arası yumuşak geçiş.
+    soft = 0.07 * top
+    share = np.zeros((len(P), 1 + 3 * len(chains)), np.float32)     # 0. sütun: el
+    for c_i, c in enumerate(chains):
+        x, mids, i = P @ lat, c['mids'], c['i']
+        part = np.ones(len(P))
+        if len(mids) > 1:
+            part = np.clip(1 - np.abs(x - mids[i]) / abs(mids[0] - mids[1] if i == 0 else mids[i - 1] - mids[i]), 0, 1)
+            part[(x > mids[0]) if i == 0 else np.zeros(len(P), bool)] = 1
+            part[(x < mids[-1]) if i == len(mids) - 1 else np.zeros(len(P), bool)] = 1
+        part = part * (c['near'] | (D > c['levels'][0] - soft) & ~np.any(
+            [o['vox'] for o in chains if o['vox'] is not c['vox']] or [np.zeros(len(P), bool)], axis=0)
+            * (np.linalg.norm(P - c['pts'][0], axis=1) < 0.16 * L))
+        step = [np.clip((D - (lv - soft)) / (2 * soft), 0, 1) for lv in c['levels'][:3]]
+        step = [u * u * (3 - 2 * u) for u in step]
+        for k in range(3):
+            share[:, 1 + 3 * c_i + k] = part * (step[k] - (step[k + 1] if k < 2 else 0))
+    total = share.sum(1, keepdims=True)
+    share /= np.maximum(total, 1)
+    share[:, 0] = np.clip(1 - share.sum(1), 0, 1)
+    to_world = lambda x: x @ B + wrist                  # noqa: E731
+    for c in chains:
+        c['world'] = to_world(c['pts'])
+    return dict(chains=chains, share=share, tree=cKDTree(P), s=s, B=B, wrist=wrist, palm=palm @ B, lat=lat @ B,
+                along=(knuckle - palm0) @ B, thumb=thumb is not None)
+
+
+def add_fingers(parts, rig):
+    """El kemiğinin ağırlığını parmak kemiklerine paylaştırır. Eklenen el sayısını döndürür."""
+    from scipy.sparse import csr_matrix, diags
+    plans = {}
+    for side in ('Left', 'Right'):
+        if side not in rig.info['template']:
+            plan = _finger_plan(parts, rig, side)
+            if plan:
+                plans[side] = plan
+    rig.info['fingers'] = {}
+    for side, plan in plans.items():
+        hand, first = rig.names.index(side + 'Hand'), len(rig.names)
+        joints, tails = [], []
+        for c in plan['chains']:
+            seg = np.diff(c['world'], axis=0)
+            seg /= np.maximum(np.linalg.norm(seg, axis=1, keepdims=True), 1e-9)
+            before = plan['along'] / np.linalg.norm(plan['along'])
+            for k in range(3):
+                b = len(rig.names)
+                name = f"{side}Hand{c['name']}{k + 1}"
+                rig.names.append(name)
+                rig.parent.append(hand if k == 0 else b - 1)
+                joints.append(c['world'][k])
+                tails.append(c['world'][k + 1])
+                if c['name'] == 'Thumb':                # başparmak avuca ve işaret parmağına doğru kapanır
+                    axis = np.cross(seg[k], plan['palm'] - 0.8 * plan['lat'])
+                    flex = 0.0
+                else:
+                    axis = np.cross(before, plan['palm'])
+                    prev = before if k == 0 else seg[k - 1]
+                    flex = float(np.arctan2(seg[k] @ plan['palm'], seg[k] @ before) - np.arctan2(prev @ plan['palm'], prev @ before))
+                rig.info['fingers'][name] = (axis / max(np.linalg.norm(axis), 1e-9), flex, c['name'], k)
+        rig.joints = np.concatenate([rig.joints, joints])
+        rig.tails = np.concatenate([rig.tails, tails])
+        for n, (p, (j, w)) in enumerate(zip(parts, rig.weights)):
+            hw = (w * (j == hand)).sum(1)
+            ids = np.flatnonzero(hw > 0.02)
+            if not len(ids):
+                continue
+            nrm = _normals(p.v, p.f, _weld(p.v, plan['s'].h * 1e-3))[ids]
+            q = (p.v[ids] - 0.8 * plan['s'].h * nrm - plan['wrist']) @ plan['B'].T
+            sh = plan['share'][plan['tree'].query(q)[1]]
+            # Yüzey boyunca kısa yumuşatma.
+            remap = np.full(len(p.v), -1)
+            remap[ids] = np.arange(len(ids))
+            f = remap[p.f]
+            f = f[(f >= 0).all(1)]
+            if len(f):
+                M = csr_matrix((np.ones(6 * len(f)), (f[:, [0, 1, 2, 1, 2, 0]].ravel(), f[:, [1, 2, 0, 0, 1, 2]].ravel())), (len(ids),) * 2)
+                M.data[:] = 1
+                M = diags(1 / (np.asarray(M.sum(1)).ravel() + 1)) @ (M + diags(np.ones(len(ids))))
+                sh = M @ sh
+            cols = np.r_[hand, np.arange(first, first + sh.shape[1] - 1)]
+            rows = np.c_[j[ids], np.tile(cols, (len(ids), 1))]
+            vals = np.c_[np.where(j[ids] == hand, 0, w[ids]), sh * hw[ids][:, None]]
+            best = np.argsort(-vals, axis=1)[:, :4]
+            tw = np.take_along_axis(vals, best, 1)
+            tw[tw < 0.01] = 0
+            tw /= tw.sum(1, keepdims=True)
+            tj = np.take_along_axis(rows, best, 1)
+            tj[tw == 0] = 0
+            j, w = j.copy(), w.copy()
+            j[ids], w[ids] = tj, tw
+            rig.weights[n] = (j.astype(np.uint8), w.astype(np.float32))
+    return len(plans)
+
+
 def rig_human(parts):
     v = np.concatenate([p.v for p in parts])
     off = np.cumsum([0] + [len(p.v) for p in parts[:-1]])
     f = np.concatenate([p.f + o for p, o in zip(parts, off)])
     s = Solid(v, f)
-    return _bind(parts, s, _find_human(s))
+    rig = _bind(parts, s, _find_human(s))
+    add_fingers(parts, rig)
+    return rig
 
 
 def rig_object(parts):
@@ -947,6 +1250,7 @@ def _human_pose(rig, clip, t):
     hips, spine, chest, head = [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]   # (eğ-öne, dön, yana yat)
     move = np.zeros(3)
     air = 0.0
+    grip = {1: 0.35, -1: 0.35}                          # 0 açık el, 1 yumruk; dizi ise parmak parmak
 
     if clip == 'Bekleme':
         chest[0] = 0.025 * s(tau)
@@ -955,10 +1259,12 @@ def _human_pose(rig, clip, t):
         for k in (1, -1):
             arm[k][0] += 0.02 * s(tau)
         move[0] = 0.006 * H * s(tau)
+        grip = {1: 0.33 + 0.05 * s(tau), -1: 0.33 + 0.05 * s(tau + 0.6)}
         leg[1][0] += -0.012 * s(tau)
         leg[-1][0] += 0.012 * s(tau)
     elif clip in ('Yürüme', 'Koşma'):
         run = clip == 'Koşma'
+        grip = {1: 0.85, -1: 0.85} if run else {1: 0.4 + 0.08 * s(tau), -1: 0.4 - 0.08 * s(tau)}
         swing, lift, push = (0.75, 1.5, 0.35) if run else (0.42, 0.95, 0.10)
         for k in (1, -1):
             ph = tau + (0 if k == 1 else np.pi)
@@ -981,9 +1287,22 @@ def _human_pose(rig, clip, t):
         on = on * on * (3 - 2 * on)
         arm[k] = [out + on * (1.75 - out), 0.15 * on]
         fore[k] = [out * 0.8 + on * (2.95 - out * 0.8 + 0.38 * s(4 * tau)), 0.15]
+        grip[k] = [0.35 - on * (0.33 - 0.10 * s(4 * tau + 0.5 * n)) for n in range(5)]
         head[2] = 0.08 * on
         chest[2] = 0.04 * on
         chest[0] = 0.02 * s(tau)
+    elif clip == 'Parmaklar':
+        on = min(1, 5 * t, 5 * (1 - t))
+        on = on * on * (3 - 2 * on)
+        for k in (1, -1):
+            arm[k] = [out + 0.15 * on, 0.35 * on]
+            fore[k] = [out * 0.8 + 0.10 * on, 0.15 + 2.25 * on]
+            # Önce parmaklar sırayla kapanıp açılır, sonra iki kez yumruk.
+            wave = [np.clip(np.interp(t, [.18 + .035 * n, .28 + .035 * n, .36 + .035 * n, .46 + .035 * n], [0, 1, 1, 0]), 0, 1)
+                    for n in (4, 0, 1, 2, 3)]
+            fist = np.interp(t, [.62, .67, .71, .76, .80, .85], [0, 1, 0, 0, 1, 0])
+            grip[k] = [(1 - on) * 0.35 + on * max(a, fist) for a in wave]
+        head[0] = 0.12 * on
     elif clip == 'Zıplama':
         key = np.array([0, .18, .32, .5, .68, .80, 1])
         crouch = np.interp(t, key, [0, 1, 0, .25, 0, .8, 0])
@@ -997,6 +1316,7 @@ def _human_pose(rig, clip, t):
             arm[k][1] = swingup
             fore[k] = [out * 0.8, swingup + 0.3]
         spine[0] = 0.35 * crouch
+        grip = {k: float(np.interp(t, key, [.35, .95, .5, .05, .3, .6, .35])) for k in (1, -1)}
         head[0] = -0.2 * crouch
     elif clip == 'Dans':
         b = 2 * tau                                     # iki vuruşluk salınım
@@ -1005,6 +1325,7 @@ def _human_pose(rig, clip, t):
             arm[k] = [0.9 + 0.9 * up, 0.35]
             fore[k] = [1.5 + 1.5 * up, 0.5 + 0.2 * s(b)]
             bend = 0.22 + 0.18 * c(b)
+            grip[k] = 0.45 + 0.45 * s(b + (0 if k == 1 else np.pi))
             leg[k] = [0.14, bend]
             knee[k] = 2 * bend
         hips[2] = 0.13 * s(tau)
@@ -1022,6 +1343,7 @@ def _human_pose(rig, clip, t):
         d = np.array([side * s(e[0]), -c(e[0]), 0.0])
         return _rot(_quat(X, -e[1]), d)
 
+    fingers = i.get('fingers', {})
     G, L = {}, {}
     for b, name in enumerate(rig.names):
         par = rig.parent[b]
@@ -1037,7 +1359,16 @@ def _human_pose(rig, clip, t):
 
         def local(e):
             return _mul(_mul(flip, euler(e)), _inv(flip))
-        if name == 'Hips':
+        if name in fingers:
+            axis, flex, finger, k = fingers[name]
+            v = grip[side]
+            v = float(v[FINGERS.index(finger)] if isinstance(v, (list, tuple)) else v)
+            if finger == 'Thumb':
+                turn = v * (0.35, 0.45, 0.5)[k]
+            else:
+                turn = float(np.clip((0.06, 0.06, 0.05)[k] + v * (1.05, 1.35, 0.8)[k] - flex, -0.9, 1.3))
+            g = _mul(pg, _quat(axis, turn))
+        elif name == 'Hips':
             g = local(hips)
         elif name in ('Spine', 'Spine1', 'Neck', 'Head'):
             e = {'Spine': spine, 'Spine1': chest, 'Neck': np.array(head) / 2, 'Head': np.array(head) / 2}[name]
@@ -1084,7 +1415,7 @@ def _human_pose(rig, clip, t):
     return L, rig.joints[0] + move
 
 
-DURATION = {'Bekleme': 3.0, 'Yürüme': 1.1, 'Koşma': 0.7, 'El sallama': 2.5, 'Zıplama': 1.5, 'Dans': 2.0}
+DURATION = {'Parmaklar': 5.0, 'Bekleme': 3.0, 'Yürüme': 1.1, 'Koşma': 0.7, 'El sallama': 2.5, 'Zıplama': 1.5, 'Dans': 2.0}
 
 
 def animate(rig, first):
@@ -1093,6 +1424,8 @@ def animate(rig, first):
     names = HUMAN_CLIPS if rig.kind == 'İnsan' else OBJECT_CLIPS
     if len(rig.info.get('template', ())) == 2:
         names = [n for n in names if n != 'El sallama']
+    if not rig.info.get('fingers'):
+        names = [n for n in names if n != 'Parmaklar']
     for clip in sorted(names, key=lambda n: n != first):
         if rig.kind == 'İnsan':
             n = round(DURATION[clip] * FPS)
@@ -1231,9 +1564,12 @@ def write_glb(parts, path, rig=None, clips=()):
 
     for name, times, tracks in clips:
         ta = accessor(times.astype(np.float32), 'SCALAR', bounds=True)
+        ends = accessor(times[[0, -1]].astype(np.float32), 'SCALAR', bounds=True)
         an = {'name': name, 'samplers': [], 'channels': []}
         for b, prop, val in tracks:
-            an['samplers'].append({'input': ta, 'interpolation': 'LINEAR',
+            still = np.ptp(val, axis=0).max() < 1e-4        # kıpırdamayan kemiğe iki kare yeter
+            val = val[[0, -1]] if still else val
+            an['samplers'].append({'input': ends if still else ta, 'interpolation': 'LINEAR',
                                    'output': accessor(val.astype(np.float32), 'VEC4' if prop == 'rotation' else 'VEC3')})
             an['channels'].append({'sampler': len(an['samplers']) - 1, 'target': {'node': b, 'path': prop}})
         doc.setdefault('animations', []).append(an)
@@ -1342,7 +1678,9 @@ def convert(source, folder, fmt='GLB', size='Oyun', rig='Kemiksiz', clip='Durağ
     if rig == 'İnsan':
         try:
             built = rig_human(parts)
-            notes.append(f'İskelet: insan, {len(built.names)} kemik')
+            notes.append(f'İskelet: insan, {len(built.names)} kemik' + (', parmaklar dahil' if built.info['fingers'] else ''))
+            if not built.info['fingers'] and len(built.info['template']) < 2:
+                notes.append('Not: parmaklar seçilemedi, her el tek kemik.')
             if built.info['template']:
                 notes.append('Not: kollar gövdeye bitişik çıktı, bu yüzden animasyonda gövdeyle birlikte hareket '
                              'eder. Kolları gövdeden ayrı bir fotoğraf daha iyi sonuç verir.')

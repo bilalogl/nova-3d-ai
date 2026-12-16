@@ -35,7 +35,8 @@ ROWS = [('mode', MODES[:3]), ('mode', MODES[3:]),
         ('size', ('Mobil', 'Oyun', 'Orijinal')),
         ('rig', ('Kemiksiz', 'İnsan', 'Nesne')),
         ('clip', ('Durağan', 'Bekleme', 'Yürüme', 'Koşma')),
-        ('clip', ('El sallama', 'Zıplama', 'Dans', 'Dönme'))]
+        ('clip', ('El sallama', 'Parmaklar', 'Zıplama')),
+        ('clip', ('Dans', 'Dönme'))]
 LABEL = {'mode': 'Tür', 'quality': 'Kalite', 'format': 'Biçim', 'size': 'Boyut', 'rig': 'Kemik', 'clip': 'Animasyon'}
 AGAIN, STATUS = 'Son modeli işle', 'Durum'
 

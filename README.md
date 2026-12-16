@@ -43,15 +43,15 @@ Gizli anahtarları GitHub'a yükleme.
 
 - **Düşük / Orta / Yüksek**, **GLB / OBJ / STL**
 - **Boyut:** Mobil (10 bin üçgen, 1024 px doku), Oyun (30 bin, 2048 px), Orijinal
-- **Kemik:** Kemiksiz, İnsan (21 kemik, Mixamo düzeninde adlar), Nesne (2 kemik)
-- **Animasyon:** İnsan için Bekleme, Yürüme, Koşma, El sallama, Zıplama, Dans; nesne için Dönme, Süzülme, Zıplama. Hepsi aynı GLB'nin içindedir, seçtiğin ilk sırada gelir.
+- **Kemik:** Kemiksiz, İnsan (gövdede 21 kemik, el başına 15 parmak kemiğine kadar; Mixamo düzeninde adlar), Nesne (2 kemik)
+- **Animasyon:** İnsan için Bekleme, Yürüme, Koşma, El sallama, Parmaklar, Zıplama, Dans; nesne için Dönme, Süzülme, Zıplama. Hepsi aynı GLB'nin içindedir, seçtiğin ilk sırada gelir.
 - **Son modeli işle:** Son modeli yeni ayarlarla yeniden verir, GPU kotası harcamaz. Sunucu yeniden başlarsa kayıt silinir.
 - Bota `.glb`, `.obj` veya `.stl` dosyası da gönderilebilir (en çok 20 MB); kemik ve animasyon GPU kullanmadan eklenir.
 
 ## Sınırlar
 
 - Kemik ve animasyon yalnızca GLB biçiminde taşınır. Dokulu OBJ, resmiyle birlikte ZIP olarak gelir. STL doku taşımaz.
-- İnsan iskeleti ayakta duran, iki kollu ve iki bacaklı karakterler içindir. En iyi sonuç kolları gövdeden ayrı, boydan bir fotoğrafla alınır. Kollar gövdeye kaynamışsa gövdeyle birlikte hareket eder. Karakter algılanmazsa nesne iskeleti kullanılır. Dört ayaklı hayvan iskeleti yoktur.
+- İnsan iskeleti ayakta duran, iki kollu ve iki bacaklı karakterler içindir. En iyi sonuç kolları gövdeden ayrı, boydan bir fotoğrafla alınır. Kollar gövdeye kaynamışsa gövdeyle birlikte hareket eder. Karakter algılanmazsa nesne iskeleti kullanılır. Dört ayaklı hayvan iskeleti yoktur. Bitişik çıkan parmaklar yan yana bölünür; el seçilemezse parmak kemiği eklenmez.
 - Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika, PRO 40 dakika. Kota bütün türler için ortaktır.
 - Ayarlar bellekte tutulur, yeniden başlatmada sıfırlanır.
 
