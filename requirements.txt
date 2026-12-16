@@ -1,4 +1,9 @@
 flask>=3,<4
 requests>=2.32,<3
-gradio_client>=1.5,<3
+gradio_client>=2,<3
 gunicorn>=23,<24
+numpy>=2,<3
+scipy>=1.14,<2
+pillow>=11
+trimesh>=4.5,<5
+fast-simplification>=0.1.9,<1

@@ -1,0 +1,1360 @@
+"""NOVA 3D AI - model işleme: optimizasyon, otomatik kemik, animasyon, dışa aktarma.
+
+GPU gerektirmez. Tek giriş noktası convert() işlevidir.
+Eksenler glTF ile aynıdır: +Y yukarı, +Z ön, karakterin solu +X.
+"""
+import io
+import json
+import os
+import struct
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+# Boyut seçeneği -> (hedef üçgen sayısı, en büyük doku kenarı)
+SIZES = {'Mobil': (10_000, 1024), 'Oyun': (30_000, 2048), 'Orijinal': (None, None)}
+# 'Orijinal' seçiliyken bile aşılmayan sınır: 512 MB bellekli sunucu bundan büyük modeli işleyemez.
+MAX_FACES = int(os.getenv('MAX_FACES', '300000'))
+HUMAN_CLIPS = ('Bekleme', 'Yürüme', 'Koşma', 'El sallama', 'Zıplama', 'Dans')
+OBJECT_CLIPS = ('Dönme', 'Süzülme', 'Zıplama')
+FPS = 24
+
+
+class ModelError(ValueError):
+    """Kullanıcıya olduğu gibi gösterilebilecek hata."""
+
+
+@dataclass
+class Part:
+    v: np.ndarray                      # (N,3) konum
+    f: np.ndarray                      # (M,3) üçgen
+    uv: np.ndarray | None = None       # trimesh düzeni: V yukarı
+    color: np.ndarray | None = None    # (N,4) uint8
+    material: dict = field(default_factory=dict)
+
+
+# --------------------------------------------------------------- yükleme
+
+def _material(visual):
+    from trimesh.visual.material import PBRMaterial
+    mat = getattr(visual, 'material', None)
+    if mat is None:
+        return {}
+    if not isinstance(mat, PBRMaterial):
+        try:
+            mat = mat.to_pbr()
+        except Exception:
+            return {}
+    out = {}
+    for key in ('baseColorTexture', 'metallicRoughnessTexture', 'normalTexture',
+                'occlusionTexture', 'emissiveTexture'):
+        if getattr(mat, key, None) is not None:
+            out[key] = getattr(mat, key)
+    if mat.baseColorFactor is not None:
+        c = np.asarray(mat.baseColorFactor, float)
+        out['baseColorFactor'] = (c / 255 if c.max() > 1 else c).tolist()
+    if mat.emissiveFactor is not None:
+        out['emissiveFactor'] = np.clip(np.asarray(mat.emissiveFactor, float), 0, 1).tolist()
+    for key in ('metallicFactor', 'roughnessFactor', 'alphaCutoff'):
+        if getattr(mat, key, None) is not None:
+            out[key] = float(getattr(mat, key))
+    if mat.alphaMode in ('MASK', 'BLEND'):
+        out['alphaMode'] = mat.alphaMode
+    if mat.doubleSided:
+        out['doubleSided'] = True
+    return out
+
+
+def load(path):
+    import trimesh
+    try:
+        scene = trimesh.load(str(path), force='scene', process=False)
+    except Exception as e:
+        raise ModelError('Model dosyası okunamadı, bozuk veya desteklenmeyen biçimde olabilir.') from e
+    parts = []
+    for node in scene.graph.nodes_geometry:
+        matrix, name = scene.graph[node]
+        g = scene.geometry[name]
+        if not isinstance(g, trimesh.Trimesh) or not len(g.faces):
+            continue
+        v = np.asarray(g.vertices, np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+        f = np.asarray(g.faces).astype(np.int32)
+        if np.linalg.det(matrix[:3, :3]) < 0:
+            f = f[:, ::-1]
+        uv = color = None
+        if g.visual.kind == 'texture' and g.visual.uv is not None and len(g.visual.uv) == len(v):
+            uv = np.asarray(g.visual.uv, np.float64)
+        elif g.visual.kind == 'vertex':
+            color = np.asarray(g.visual.vertex_colors, np.uint8)
+        elif g.visual.kind == 'face':          # yüz rengi: köşeleri ayırıp köşe rengine çevir
+            color = np.repeat(np.asarray(g.visual.face_colors, np.uint8), 3, axis=0)
+            v, f = v[f.ravel()], np.arange(len(f) * 3).reshape(-1, 3)
+        parts.append(Part(v, f, uv, color, _material(g.visual)))
+        g._cache.clear()
+    if not parts:
+        raise ModelError('Dosyada üçgen yüzey bulunamadı.')
+    return parts
+
+
+def faces_total(parts):
+    return sum(len(p.f) for p in parts)
+
+
+# ----------------------------------------------------------- yardımcılar
+
+def _weld(v, tol):
+    """Aynı konumdaki köşelere ortak numara verir."""
+    lo = v.min(0)
+    tol = max(tol, float((v.max(0) - lo).max()) / 2_000_000)      # üç eksen tek int64'e sığsın
+    key = np.zeros(len(v), np.int64)
+    for a in range(3):
+        key = (key << 21) | np.rint((v[:, a] - lo[a]) / tol).astype(np.int64)
+    return np.unique(key, return_inverse=True)[1].ravel()
+
+
+def _extent(parts):
+    lo = np.min([p.v.min(0) for p in parts], axis=0)
+    hi = np.max([p.v.max(0) for p in parts], axis=0)
+    return lo, hi
+
+
+def _compact(p):
+    used = np.zeros(len(p.v), bool)
+    used[p.f.ravel()] = True
+    remap = np.cumsum(used) - 1
+    p.v, p.f = p.v[used], remap[p.f]
+    p.uv = None if p.uv is None else p.uv[used]
+    p.color = None if p.color is None else p.color[used]
+    return p
+
+
+def _normals(v, f, weld):
+    """UV dikişlerinde kırılma göstermeyen yumuşak normaller."""
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    n = weld.max() + 1
+    w = weld[f]
+    acc = np.stack([sum(np.bincount(w[:, c], fn[:, a], n) for c in range(3)) for a in range(3)], 1)
+    ln = np.linalg.norm(acc, axis=1, keepdims=True)
+    acc = np.where(ln > 1e-20, acc / np.maximum(ln, 1e-20), [0.0, 1.0, 0.0])
+    return acc[weld]
+
+
+# ---------------------------------------------------------- optimizasyon
+
+def _drop_floaters(p, diag):
+    """Ana gövdeden kopuk, çok küçük parçaları siler."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    w = _weld(p.v, diag * 1e-6)
+    a, b = w[p.f[:, [0, 1]]].ravel('F'), w[p.f[:, [1, 2]]].ravel('F')
+    half = len(p.f)
+    i, j = np.r_[a[:half], a[half:]], np.r_[b[:half], b[half:]]
+    n = w.max() + 1
+    count, label = connected_components(coo_matrix((np.ones(len(i), bool), (i, j)), (n, n)), directed=False)
+    if count == 1:
+        return p
+    vl = label[w]
+    lo, hi = np.full((count, 3), np.inf), np.full((count, 3), -np.inf)
+    np.minimum.at(lo, vl, p.v)
+    np.maximum.at(hi, vl, p.v)
+    keep = np.linalg.norm(hi - lo, axis=1) > 0.03 * diag
+    if keep.all() or not keep.any():
+        return p
+    p.f = p.f[keep[vl[p.f[:, 0]]]]
+    return _compact(p)
+
+
+def _decimate_plain(p, target, diag):
+    """Dokusuz yüzey: hızlı kuadrik sadeleştirme."""
+    import fast_simplification
+    w = _weld(p.v, diag * 1e-6)
+    _, first = np.unique(w, return_index=True)
+    v, f = p.v[first].astype(np.float32), w.astype(np.int32)[p.f]
+    material, p.v, p.f = p.material, None, None         # büyük ham modeli bellekte tutma
+    del w, first
+    f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
+    if len(f) > 400_000:                                # çok sık modelde önce ızgara birleştirme (az bellek)
+        area = 0.5 * sum(np.linalg.norm(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]), axis=1).sum()
+                         for t in np.array_split(f, 20))
+        lo, cell = v.min(0), float(np.sqrt(area / 170_000))
+        key = np.zeros(len(v), np.int64)
+        for a in range(3):
+            key = (key << 21) | ((v[:, a] - lo[a]) / cell).astype(np.int64)
+        c = np.unique(key, return_inverse=True)[1].ravel()
+        n = np.bincount(c)
+        v = np.stack([np.bincount(c, v[:, a]) / n for a in range(3)], 1).astype(np.float32)
+        f = c.astype(np.int32)[f]
+        f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
+        del key, c, n
+    if len(f) > target:
+        v, f = fast_simplification.simplify(v, f, target_count=int(target))
+    return _compact(Part(v.astype(np.float64), f.astype(np.int64), material=material))
+
+
+def _decimate_attr(p, target, diag):
+    """Dokulu yüzey: köşe birleştirme. Dikiş köşeleri kilitlidir, bu yüzden doku kaymaz.
+
+    Her turda birbirine komşu olmayan en ucuz köşeler, bir komşusunun üstüne çekilir.
+    """
+    from scipy.sparse import csr_matrix
+    v, f = p.v, p.f.astype(np.int64)
+    n = len(v)
+    w = _weld(v, diag * 1e-6)
+    f = f[(w[f[:, 0]] != w[f[:, 1]]) & (w[f[:, 1]] != w[f[:, 2]]) & (w[f[:, 0]] != w[f[:, 2]])]
+    locked = np.bincount(w)[w] > 1
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    _, inv, cnt = np.unique(e[:, 0] * n + e[:, 1], return_inverse=True, return_counts=True)
+    locked[e[cnt[inv.ravel()] != 2].ravel()] = True
+
+    def plane_quadrics(f):
+        c = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+        a = np.linalg.norm(c, axis=1)
+        c = c / np.maximum(a, 1e-30)[:, None]
+        pl = np.c_[c, -np.einsum('ij,ij->i', c, v[f[:, 0]])]
+        return np.einsum('i,ij,ik->ijk', a, pl, pl).reshape(-1, 16)
+
+    q = plane_quadrics(f)
+    Q = np.zeros((n, 16))
+    for c in range(3):
+        for k in range(16):
+            Q[:, k] += np.bincount(f[:, c], q[:, k], n)
+    del q
+    banned = np.empty(0, np.int64)
+    attr = p.uv
+    col = None if p.color is None else p.color.astype(float) / 255
+    for _ in range(200):
+        need = (len(f) - target + 1) // 2
+        if need <= 0:
+            break
+        src = np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]])
+        dst = np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]])
+        ok = ~locked[src]
+        key = np.unique(src[ok] * n + dst[ok])
+        key = key[~np.isin(key, banned)]
+        if not len(key):
+            break
+        src, dst = key // n, key % n
+        h = np.c_[v[dst], np.ones(len(dst))]
+        cost = np.einsum('ij,ijk,ik->i', h, Q[src].reshape(-1, 4, 4), h)
+        cost = np.maximum(cost, 0) + 1e-6 * np.sum((v[src] - v[dst]) ** 2, 1) ** 2
+        if col is not None:
+            cost += 0.02 * np.sum((col[src] - col[dst]) ** 2, 1) * np.sum((v[src] - v[dst]) ** 2, 1) ** 2
+        order = np.lexsort((cost, src))
+        src, dst, cost = src[order], dst[order], cost[order]
+        first = np.r_[True, src[1:] != src[:-1]]
+        src, dst, cost = src[first], dst[first], cost[first]
+
+        # Her yüzde en çok bir köşe hareket edebilir.
+        rank = np.full(n, n + 1, np.int64)
+        rank[src[np.argsort(cost, kind='stable')]] = np.arange(len(src))
+        rank[rank > max(len(src) * 0.35, min(need, 64))] = n + 1
+        fmin = rank[f].min(1)
+        win = rank <= n
+        for c in range(3):
+            lose = rank[f[:, c]] != fmin
+            win[f[lose, c]] = False
+        sel = win[src]
+        src, dst = src[sel], dst[sel]
+        if not len(src):
+            break
+        to = np.arange(n)
+        to[src] = dst
+
+        # Ters dönen yüz ve bozulan topoloji denetimi.
+        moved = win[f].any(1)
+        fo = f[moved]
+        fn = to[fo]
+        live = (fn[:, 0] != fn[:, 1]) & (fn[:, 1] != fn[:, 2]) & (fn[:, 0] != fn[:, 2])
+        who = np.where(win[fo[:, 0]], fo[:, 0], np.where(win[fo[:, 1]], fo[:, 1], fo[:, 2]))
+        a = np.cross(v[fo[:, 1]] - v[fo[:, 0]], v[fo[:, 2]] - v[fo[:, 0]])
+        b = np.cross(v[fn[:, 1]] - v[fn[:, 0]], v[fn[:, 2]] - v[fn[:, 0]])
+        la, lb = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
+        flip = np.einsum('ij,ij->i', a, b) < 0.5 * la * lb
+        if attr is not None:
+            def area2(t):
+                x, y = attr[t[:, 1]] - attr[t[:, 0]], attr[t[:, 2]] - attr[t[:, 0]]
+                return x[:, 0] * y[:, 1] - x[:, 1] * y[:, 0]
+            flip |= area2(fo) * area2(fn) < 0
+        bad = np.zeros(n, bool)
+        bad[who[flip & live]] = True
+        A = csr_matrix((np.ones(6 * len(f), np.int32),
+                        (np.concatenate([f[:, 0], f[:, 1], f[:, 2], f[:, 1], f[:, 2], f[:, 0]]),
+                         np.concatenate([f[:, 1], f[:, 2], f[:, 0], f[:, 0], f[:, 1], f[:, 2]]))), (n, n))
+        A.data[:] = 1
+        common = np.asarray(A[src].multiply(A[dst]).sum(1)).ravel()
+        bad[src[common != 2]] = True
+        banned = np.r_[banned, src[bad[src]] * n + dst[bad[src]]]
+        good = ~bad[src]
+        src, dst = src[good], dst[good]
+        if len(src) > need:
+            best = np.argsort(rank[src])[:need]
+            src, dst = src[best], dst[best]
+        if not len(src):
+            continue
+        to = np.arange(n)
+        to[src] = dst
+        np.add.at(Q, dst, Q[src])
+        f = to[f]
+        f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
+    p.f = f
+    return _compact(p)
+
+
+def optimize(parts, size):
+    target, tex = SIZES[size]
+    lo, hi = _extent(parts)
+    diag = float(np.linalg.norm(hi - lo)) or 1.0
+    total = faces_total(parts)
+    goal_total = target or MAX_FACES
+    if total > goal_total:
+        for n, p in enumerate(parts):
+            goal = max(int(goal_total * len(p.f) / total), 12)
+            plain = p.uv is None and p.color is None
+            parts[n] = (_decimate_plain if plain else _decimate_attr)(p, goal, diag)
+    if target is None:
+        return parts
+    if len(parts) == 1:
+        parts[0] = _drop_floaters(parts[0], diag)
+    for p in parts:
+        for key, img in list(p.material.items()):
+            if hasattr(img, 'resize') and max(img.size) > tex:
+                k = tex / max(img.size)
+                p.material[key] = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))), 1)
+    return parts
+
+
+# --------------------------------------------------------- otomatik kemik
+
+@dataclass
+class Rig:
+    names: list
+    parent: list
+    joints: np.ndarray      # (B,3) dinlenme konumu
+    tails: np.ndarray       # (B,3) kemik ucu
+    kind: str               # 'İnsan' | 'Nesne'
+    weights: list = None    # parça başına (N,4) kemik no, (N,4) ağırlık
+    info: dict = field(default_factory=dict)
+
+
+HUMAN_BONES = [('Hips', None), ('Spine', 'Hips'), ('Spine1', 'Spine'), ('Neck', 'Spine1'), ('Head', 'Neck')]
+for _s in ('Left', 'Right'):
+    HUMAN_BONES += [(_s + 'Shoulder', 'Spine1'), (_s + 'Arm', _s + 'Shoulder'), (_s + 'ForeArm', _s + 'Arm'),
+                    (_s + 'Hand', _s + 'ForeArm'), (_s + 'UpLeg', 'Hips'), (_s + 'Leg', _s + 'UpLeg'),
+                    (_s + 'Foot', _s + 'Leg'), (_s + 'ToeBase', _s + 'Foot')]
+
+
+def _surface_samples(v, f, step):
+    """Her üçgeni en fazla `step` aralıklı noktalarla örnekler."""
+    t = v[f]
+    edge = np.sqrt(np.max([np.sum((t[:, i] - t[:, (i + 1) % 3]) ** 2, 1) for i in range(3)], axis=0))
+    n = np.clip(np.ceil(edge / step), 1, 400).astype(int)
+    for k in np.unique(n):
+        a, b = np.meshgrid(np.arange(k + 1), np.arange(k + 1), indexing='ij')
+        m = a + b <= k
+        bary = np.c_[a[m], b[m], k - a[m] - b[m]] / k
+        tri = t[n == k]
+        block = max(1, 400_000 // len(bary))
+        for s in range(0, len(tri), block):
+            yield np.einsum('kc,tcd->tkd', bary, tri[s:s + block]).reshape(-1, 3)
+
+
+class Solid:
+    """Modelin dolu voksel hâli ve içinden geçen en kısa yol çizgesi."""
+
+    def __init__(self, v, f, res=128, limit=90_000):
+        from scipy import ndimage
+        lo, hi = v.min(0), v.max(0)
+        while True:
+            self.h = float((hi - lo).max()) / res
+            self.lo = lo - 1.5 * self.h
+            shape = np.ceil((hi - self.lo) / self.h).astype(int) + 2
+            g = np.zeros(shape, bool)
+            for pts in _surface_samples(v, f, self.h * 0.7):
+                i = ((pts - self.lo) / self.h).astype(int)
+                g[i[:, 0], i[:, 1], i[:, 2]] = True
+            g = ndimage.binary_fill_holes(g)
+            # Küçük deliklere karşı: dilim dilim de doldur (iki eksende dolu çıkan voksel içeridedir).
+            ya = np.stack([ndimage.binary_fill_holes(g[:, k]) for k in range(shape[1])], 1)
+            za = np.stack([ndimage.binary_fill_holes(g[:, :, k]) for k in range(shape[2])], 2)
+            xa = np.stack([ndimage.binary_fill_holes(g[k]) for k in range(shape[0])], 0)
+            g |= (ya.astype(np.int8) + za + xa) >= 2
+            if g.sum() <= limit or res <= 24:
+                break
+            res = max(24, int(res * min(0.9, (limit / g.sum()) ** (1 / 3))))
+        self.grid = g
+        self.ijk = np.argwhere(g)
+        self.pos = self.lo + (self.ijk + 0.5) * self.h
+        self.index = np.full(shape, -1, np.int64)
+        self.index[g] = np.arange(len(self.ijk))
+        self._graph = None
+
+    @property
+    def graph(self):
+        if self._graph is None:
+            self._graph = self.subgraph(np.ones(len(self.ijk), bool))
+        return self._graph
+
+    def subgraph(self, mask):
+        from scipy.sparse import csr_matrix
+        rows, cols, vals = [], [], []
+        offs = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) > (0, 0, 0)]
+        for o in offs:
+            j = self.index[tuple((self.ijk + o).T)]
+            ok = (j >= 0) & mask
+            ok[ok] &= mask[j[ok]]
+            rows.append(np.flatnonzero(ok))
+            cols.append(j[ok])
+            vals.append(np.full(ok.sum(), np.linalg.norm(o) * self.h))
+        n = len(self.ijk)
+        return csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), (n, n))
+
+    def distance(self, sources, graph=None):
+        from scipy.sparse.csgraph import dijkstra
+        return dijkstra(self.graph if graph is None else graph, directed=False,
+                        indices=np.unique(sources), min_only=True)
+
+    def nearest(self, pts, mask=None):
+        from scipy.spatial import cKDTree
+        ids = np.arange(len(self.pos)) if mask is None else np.flatnonzero(mask)
+        return ids[cKDTree(self.pos[ids]).query(np.atleast_2d(pts))[1]]
+
+
+def _find_human(s):
+    """İnsan biçimli gövdede eklem yerlerini bulur; uymuyorsa ModelError verir."""
+    from scipy import ndimage
+    P, H = s.pos, float(np.ptp(s.pos[:, 1]) + s.h)
+    y0 = P[:, 1].min() - s.h / 2
+    y = (P[:, 1] - y0) / H                              # 0 = taban, 1 = tepe
+    width, depth = np.ptp(P[:, 0]) / H, np.ptp(P[:, 2]) / H
+    if depth > 0.95 or width > 1.5 or width < 0.12:
+        raise ModelError('oranlar insan vücuduna benzemiyor')
+    level = s.ijk[:, 1] - s.ijk[:, 1].min()
+    L = level.max() + 1
+    cx = float(np.median(P[(y > 0.5), 0]))
+
+    # Bacaklar: tabandan yukarı, orta çizginin iki yanında ayrı duran kesitler.
+    split = np.zeros(L, bool)
+    for k in range(L):
+        sl = s.grid[:, k + s.ijk[:, 1].min(), :]
+        lab, c = ndimage.label(sl, np.ones((3, 3)))
+        if c < 2:
+            continue
+        area = ndimage.sum(sl, lab, range(1, c + 1))
+        mid = np.array([m[0] for m in ndimage.center_of_mass(sl, lab, range(1, c + 1))])
+        mx = s.lo[0] + (mid + 0.5) * s.h - cx
+        big = area >= 0.12 * area.sum()
+        split[k] = (big & (mx < -0.01 * H)).any() and (big & (mx > 0.01 * H)).any() \
+            and not (big & (np.abs(mx) <= 0.01 * H)).any()
+    low = split[int(0.08 * L):int(0.62 * L)]
+    crotch, legs_apart = 0.47, False
+    if low.mean() > 0.25:
+        runs, start = [], None
+        for i, on in enumerate(np.r_[low, False]):
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                runs.append((start, i))
+                start = None
+        merged = [list(runs[0])]
+        for a, b in runs[1:]:                           # küçük temasları (diz vb.) yok say
+            if a - merged[-1][1] <= 0.05 * L:
+                merged[-1][1] = b
+            else:
+                merged.append([a, b])
+        a, b = max(merged, key=lambda r: r[1] - r[0])
+        top = (b + int(0.08 * L)) / L
+        if b - a > 0.10 * L and 0.15 <= top <= 0.60:
+            crotch, legs_apart = top, True
+
+    def blob(mask):                                     # maskedeki bağlı parçalar
+        from scipy.sparse.csgraph import connected_components
+        ids = np.flatnonzero(mask)
+        lab = np.full(len(P), -1)
+        lab[ids] = connected_components(s.graph[ids][:, ids], directed=False)[1]
+        return lab
+
+    lab = blob(y < crotch)
+    feet = np.unique(lab[(y < 0.06) & (np.abs(P[:, 0] - cx) < 0.3 * H)])
+    leg = np.isin(lab, feet[feet >= 0])
+
+    # Boyun: orta sütunda, altında ve üstünde daha kalın kesit bulunan en ince yer.
+    core = np.abs(P[:, 0] - cx) < 0.13 * H
+    area = np.bincount(level[core], minlength=L).astype(float)
+    area = ndimage.uniform_filter1d(area, max(1, round(L * 0.02)))
+    lo_k, hi_k = int(max(crotch + 0.12, 0.45) * L), int(0.93 * L)
+    above = np.maximum.accumulate(area[::-1])[::-1]
+    below = np.array([area[int(crotch * L):k + 1].max() for k in range(lo_k, hi_k)])
+    score = np.minimum(above[lo_k:hi_k], below) / np.maximum(area[lo_k:hi_k], 1)
+    # Bel de incelebilir; boyun mutlak olarak daha ince ve daha yukarıdadır.
+    prior = np.interp(np.arange(lo_k, hi_k) / L, [0.45, 0.72], [0.55, 1.0])
+    cost = np.where(score > 1.25, area[lo_k:hi_k] / prior, np.inf)
+    best = int(np.argmin(cost))
+    neck_found = bool(np.isfinite(cost[best]))
+    neck = (lo_k + best + 0.5) / L if neck_found else 0.85
+
+    def slice_center(level_y, mask, band=0.02):
+        m = mask & (np.abs(y - level_y) < band)
+        for grow in (2, 4, 8):
+            if m.any():
+                break
+            m = mask & (np.abs(y - level_y) < band * grow)
+        return P[m].mean(0) if m.any() else np.array([cx, y0 + level_y * H, np.median(P[:, 2])])
+
+    trunk = core & ~leg
+
+    def find_arms(neck):
+        """Baş ve bacaklar çıkarılınca gövdeden en uzak uçlar ellerdir."""
+        chest_y = crotch + 0.62 * (neck - crotch)
+        up = blob(y > neck + 0.02)
+        crown = up[core & (y > 0.5 * (1 + neck))]
+        crown = crown[crown >= 0]
+        head = up == np.bincount(crown).argmax() if len(crown) else np.zeros(len(P), bool)
+        if (np.abs(P[head, 0] - cx) > 0.33 * H).any():  # yukarı kalkmış kol başa değiyor
+            head &= np.abs(P[:, 0] - cx) < 0.16 * H
+        body = ~leg & ~head
+        if not body.any():
+            return {}
+        sub = s.subgraph(body)
+        D = s.distance(s.nearest(slice_center(chest_y, trunk), body), sub)
+        D[~np.isfinite(D)] = -1
+        arms = {}
+        for side in (1, -1):
+            half = body & ((P[:, 0] - cx) * side > 0.10 * H) & (D > 0)
+            if not half.any():
+                continue
+            tip = np.flatnonzero(half)[np.argmax(D[half])]
+            T = s.distance([tip], sub)
+            T[~np.isfinite(T)] = np.inf
+            ring = np.bincount((T[np.isfinite(T)] / s.h).astype(int)).astype(float)
+            ring = ndimage.uniform_filter1d(ring, 3)
+            base = None
+            for k in range(int(0.12 * H / s.h), min(int(0.55 * H / s.h), len(ring) - 1)):
+                if ring[k] > 2.0 * np.median(ring[int(0.05 * H / s.h):k + 1]):
+                    base = k * s.h
+                    break
+            if base is None or base < 0.14 * H:
+                continue                                # kol gövdeye yapışık
+
+            def ring_center(d, T=T, outer=(P[:, 0] - cx) * side > 0.02 * H):
+                m = (np.abs(T - d) < 1.5 * s.h) & outer
+                return P[m if m.any() else [np.argmin(np.abs(T - d))]].mean(0)
+            arms[side] = dict(tip=P[tip], base=base, pit=ring_center(base - 1.5 * s.h), ring=ring_center)
+        return arms
+
+    # Kalın yakalı/kasklı modelde boyun diye bel seçilebilir. Bu durumda baştan aşağı inerken
+    # genişliğin birden arttığı yer omuzdur.
+    base_j = s.ijk[:, 1].min()
+    ci = int((cx - s.lo[0]) / s.h)
+    side_comps = {1: [], -1: []}                        # gövdeden ayrı duran yan kesitler (kollar)
+    wide = np.zeros(L)
+    for k in range(int(0.3 * L), L):
+        sl = s.grid[:, k + base_j, :]
+        lab2, c = ndimage.label(sl, np.ones((3, 3)))
+        if not c:
+            continue
+        mid = [np.array(ndimage.center_of_mass(lab2 == q)) for q in range(1, c + 1)]
+        main = int(np.argmin([np.abs(np.flatnonzero((lab2 == q).any(1)) - ci).min() - 0.001 * (lab2 == q).sum()
+                              for q in range(1, c + 1)]))
+        xs = np.flatnonzero((lab2 == main + 1).any(1))
+        wide[k] = np.ptp(xs) + 1
+        for q in range(c):
+            off = s.lo[0] + (mid[q][0] + 0.5) * s.h - cx
+            if q != main and abs(off) > 0.5 * wide[k] * s.h and (lab2 == q + 1).sum() >= 3:
+                side_comps[1 if off > 0 else -1].append(
+                    (k, s.lo[0] + (mid[q][0] + 0.5) * s.h, s.lo[2] + (mid[q][1] + 0.5) * s.h))
+    if neck < 0.75:
+        for k in range(int(0.93 * L), int((neck + 0.05) * L), -1):
+            if wide[k] >= 1.6 * np.median(wide[k + int(0.03 * L):k + int(0.10 * L) + 1]) and wide[k] >= 0.18 * L:
+                neck, neck_found = min((k + 0.5) / L + 0.02, 0.9), False
+                break
+    arms = find_arms(neck)
+
+    J = {}
+    trunk_len = neck - crotch
+    for name, t in (('Hips', 0.10), ('Spine', 0.36), ('Spine1', 0.62), ('Neck', 0.98)):
+        yy = crotch + t * trunk_len
+        J[name] = np.array([cx, y0 + yy * H, slice_center(yy, trunk)[2]])
+    head_y = neck + 0.18 * (1 - neck)
+    J['Head'] = np.array([cx, y0 + head_y * H, slice_center(head_y, core)[2]])
+    top = np.array([cx, y0 + H, J['Head'][2]])
+
+    # Yön: ayak ucu bileğin önüne taşar.
+    foot = leg & (y < 0.035)
+    shin = leg & (np.abs(y - 0.12) < 0.03)
+    facing = 1.0
+    if foot.any() and shin.any():
+        mid = P[shin, 2].mean()
+        front, back = np.percentile(P[foot, 2], 98) - mid, mid - np.percentile(P[foot, 2], 2)
+        if back > front + 0.03 * H:
+            facing = -1.0
+
+    half_w = []
+    for yy in np.linspace(crotch + 0.5 * trunk_len, crotch + 0.75 * trunk_len, 5):
+        m = trunk & (np.abs(y - yy) < 0.015)
+        if m.any():
+            half_w.append(np.ptp(P[m, 0]) / 2)
+    half_w = float(np.median(half_w)) if half_w else 0.1 * H
+    sh_y = y0 + (neck - 0.16 * trunk_len) * H
+    arm_len = 0.44 * H if neck > 0.75 else 0.55 * trunk_len * H
+
+    def fit_arm(side):
+        q = np.array([c for c in side_comps[side] if crotch + 0.03 < c[0] / L < neck - 0.08])
+        if len(q) < 0.04 * L:
+            return None
+        yy = y0 + (q[:, 0] + 0.5) / L * H
+        med = np.median(q[:, 1])
+        ok = np.abs(q[:, 1] - med) < 0.08 * H
+        q, yy = q[ok], yy[ok]
+        mid = np.array([q[:, 1].mean(), yy.mean(), q[:, 2].mean()])
+        if np.ptp(yy) > 0.12 * H:
+            ax, az = np.polyfit(yy, q[:, 1], 1)[0], np.polyfit(yy, q[:, 2], 1)[0]
+        else:                                           # kısa aralıkta eğim güvenilmez: omza doğru çiz
+            rise = max(sh_y - mid[1], 0.05 * H)
+            ax, az = -0.12 * (mid[0] - cx) / rise, (J['Spine1'][2] - mid[2]) / rise
+        d = -np.array([np.clip(ax, -0.6, 0.6), 1.0, np.clip(az, -0.6, 0.6)])
+        return mid, d / np.linalg.norm(d)
+    fits = {side: None if side in arms else fit_arm(side) for side in (1, -1)}
+    template = []
+    for side, name in ((int(facing), 'Left'), (-int(facing), 'Right')):
+        src = arms.get(side)
+        mirror = False
+        if src is None and -side in arms and fits[side] is None:
+            src, mirror = arms[-side], True
+        if src:
+            pit, tip_p = src['pit'].copy(), src['tip'].copy()
+            # Omuz eklemi: kol kökünden biraz içeride, omuz yüksekliğinde.
+            inner = np.array([cx + np.sign(pit[0] - cx) * 0.75 * half_w, sh_y, J['Spine1'][2]])
+            shoulder = 0.5 * pit + 0.5 * inner
+            shoulder[1] = min(max(shoulder[1], sh_y - 0.05 * H), sh_y + 0.04 * H)
+            reach = src['base'] + np.linalg.norm(shoulder - pit)
+            el_d, wr_d = 0.577 * reach, 0.245 * reach
+            elbow = src['ring'](min(el_d, src['base'] - 2 * s.h))
+            wrist = src['ring'](wr_d)
+            pts = [shoulder, elbow, wrist, tip_p]
+            if mirror:
+                pts = [np.array([2 * cx - q[0], q[1], q[2]]) for q in pts]
+        elif fits[side] is not None or fits[-side] is not None:
+            # El kalçaya değiyor ama kol gövdeden ayrı: kol ekseni yan kesitlerden gelir.
+            other = fits[side] is None
+            mid, d = fits[-side if other else side]
+            on = -side if other else side               # other: karşı kolun yansıması
+            root = mid + d * ((sh_y - mid[1]) / d[1])
+            root[0] = cx + on * np.clip(abs(root[0] - cx), 0.5 * half_w, 0.2 * H)
+            arm = arms[-side]['base'] + 0.08 * H if -side in arms else arm_len
+            pts = [root + d * arm * k for k in (0, 0.42, 0.755, 1.0)]
+            if other:
+                pts = [np.array([2 * cx - q[0], q[1], q[2]]) for q in pts]
+        else:                                           # kol bulunamadı: gövde yanına şablon kol
+            template.append(name)
+            x = cx + side * min(half_w * 0.95, 0.13 * H)
+            pts = [np.array([x, sh_y - k * arm_len, J['Spine1'][2]]) for k in (0, 0.42, 0.755, 1.0)]
+        J[name + 'Shoulder'] = np.array([cx + side * 0.25 * abs(pts[0][0] - cx), pts[0][1], J['Spine1'][2]])
+        J[name + 'Arm'], J[name + 'ForeArm'], J[name + 'Hand'], J[name + 'Tip'] = pts
+
+        m = (leg if leg.any() else trunk) & ((P[:, 0] - cx) * side > 0)
+        hip = slice_center(crotch - 0.03, m)
+        ankle = slice_center(0.055, m)
+        knee = slice_center(0.5 * (crotch + 0.055), m)
+        hip_y = y0 + (crotch + 0.06 * trunk_len) * H
+        J[name + 'UpLeg'] = np.array([hip[0], hip_y, hip[2]])
+        J[name + 'Leg'] = knee
+        fm = m & (y < 0.05)
+        zs = P[fm, 2] * facing if fm.any() else np.array([ankle[2] * facing + 0.08 * H])
+        toe_z = np.percentile(zs, 99) * facing
+        heel_z = np.percentile(zs, 1) * facing
+        # Bilek topuğa yakındır; uzun ayakkabıda kesit ortası öne kayar.
+        if abs(toe_z - heel_z) > 0.1 * H:
+            ankle[2] = heel_z + 0.3 * (toe_z - heel_z)
+        J[name + 'Foot'] = np.array([ankle[0], y0 + 0.055 * H, ankle[2]])
+        fx = P[fm, 0].mean() if fm.any() else ankle[0]
+        J[name + 'ToeBase'] = np.array([fx, y0 + 0.02 * H, ankle[2] + 0.6 * (toe_z - ankle[2])])
+        J[name + 'ToeTip'] = np.array([fx, y0 + 0.02 * H, toe_z])
+
+    if not legs_apart and not (len(arms) == 2 and neck_found):
+        raise ModelError('kol ve bacaklar ayırt edilemedi')
+    names = [b for b, _ in HUMAN_BONES]
+    tails = {'Hips': J['Spine'], 'Spine': J['Spine1'], 'Spine1': J['Neck'], 'Neck': J['Head'], 'Head': top}
+    for n in ('Left', 'Right'):
+        tails.update({n + 'Shoulder': J[n + 'Arm'], n + 'Arm': J[n + 'ForeArm'], n + 'ForeArm': J[n + 'Hand'],
+                      n + 'Hand': J[n + 'Tip'], n + 'UpLeg': J[n + 'Leg'], n + 'Leg': J[n + 'Foot'],
+                      n + 'Foot': J[n + 'ToeBase'], n + 'ToeBase': J[n + 'ToeTip']})
+    info = dict(H=H, y0=y0, facing=facing, half_w=half_w, crotch=crotch, neck=neck, legs_apart=legs_apart,
+                arms=len(arms), template=template, neck_found=neck_found)
+    return Rig(names, [None if q is None else names.index(q) for _, q in HUMAN_BONES],
+               np.array([J[b] for b in names]), np.array([tails[b] for b in names]), 'İnsan', info=info)
+
+
+def _bind(parts, s, rig):
+    """Geodezik voksel bağlama: ağırlık, modelin içinden ölçülen uzaklığa göre dağılır."""
+    from scipy.sparse import csr_matrix, diags
+    from scipy.spatial import cKDTree
+    B = len(rig.names)
+    dist = np.empty((len(s.pos), B), np.float32)
+    tree = cKDTree(s.pos)
+    segs = []
+    for b in range(B):
+        a, c = rig.joints[b], rig.tails[b]
+        k = max(2, int(np.ceil(np.linalg.norm(c - a) / (s.h * 0.5))))
+        segs.append(a + (c - a) * np.linspace(0.04, 0.96, k)[:, None])
+    # Bölgeler: 1-2 kollar, 3-4 bacaklar, 0 gövde. Birbirine değen ama ayrı uzuvlar (el-kalça,
+    # iki bacak) arasındaki yollar kesilir; ağırlık birinden ötekine yalnızca omuzdan geçer.
+    info = rig.info
+    z, gate = _zones(s, rig, segs)
+    crotch_y = info['y0'] + info['crotch'] * info['H']
+
+    def apart(a, b, ga, gb, y):
+        arm = (a == 1) | (a == 2) | (b == 1) | (b == 2)
+        return (arm & (a != b) & ~(ga & gb)) | \
+            ((a != b) & (a >= 3) & (b >= 3) & (y < crotch_y) & info['legs_apart'])
+    g = s.graph.tocoo()
+    cut = apart(z[g.row], z[g.col], gate[g.row], gate[g.col], np.minimum(s.pos[g.row, 1], s.pos[g.col, 1]))
+    g = csr_matrix((g.data[~cut], (g.row[~cut], g.col[~cut])), g.shape)
+    for b in range(B):
+        seg = segs[b]
+        start = tree.query(seg)[1]
+        name = rig.names[b]                             # kol kemiği yalnızca kol vokselinden başlasın
+        if name.endswith(('Arm', 'Hand')):
+            own = z[start] == (1 if name.startswith('Left') else 2)
+            if own.any():
+                start = start[own]
+        d = s.distance(start, g)
+        far = ~np.isfinite(d)                           # gövdeye bağlı olmayan ada: düz uzaklık
+        if far.any():
+            d[far] = cKDTree(seg).query(s.pos[far])[0] + s.h
+        dist[:, b] = d
+    dist += 0.5 * s.h
+    # Omuz kemiği yalnızca yakın çevresini etkilesin.
+    for b, name in enumerate(rig.names):
+        if name.endswith('Shoulder'):
+            dist[:, b] *= 1.35
+    w = (dist.min(1, keepdims=True) / dist) ** 5
+    w /= w.sum(1, keepdims=True)
+    adj = g + g.T
+    adj.data[:] = 1
+    smooth = diags(1 / (np.asarray(adj.sum(1)).ravel() + 1)) @ (adj + diags(np.ones(adj.shape[0])))
+    for _ in range(2):
+        w = smooth @ w
+
+    rig.weights = []
+    for p in parts:
+        # Yüzeyin biraz içinden oku: değen iki uzvun ağırlıkları karışmasın.
+        inner = p.v - 0.8 * s.h * _normals(p.v, p.f, _weld(p.v, s.h * 1e-4))
+        d, i = tree.query(inner, k=min(8, len(s.pos)), distance_upper_bound=2.0 * s.h)
+        near = tree.query(inner)[1]
+        miss = ~np.isfinite(d)
+        i = np.where(miss, near[:, None], i)
+        k = np.where(miss, 0, np.maximum(1 - d / (2.0 * s.h), 1e-4))
+        k[apart(z[i], z[near][:, None], gate[i], gate[near][:, None], p.v[:, 1:2])] = 0   # öteki uzvu karıştırma
+        k[np.arange(len(k)), 0] += 1e-4
+        k /= k.sum(1, keepdims=True)
+        vw = np.zeros((len(p.v), B), np.float32)
+        for c in range(i.shape[1]):
+            vw += w[i[:, c]] * k[:, c:c + 1].astype(np.float32)
+        weld = _weld(p.v, s.h * 1e-4)
+        weld, vw = _tear(p, weld, vw, z[near], gate[near], apart)
+        n = weld.max() + 1
+        f = weld[p.f]
+        M = csr_matrix((np.ones(6 * len(f), np.float32), (f[:, [0, 1, 2, 1, 2, 0]].ravel(), f[:, [1, 2, 0, 0, 1, 2]].ravel())), (n, n))
+        M.data[:] = 1
+        M = diags((1 / (np.asarray(M.sum(1)).ravel() + 1)).astype(np.float32)) @ (M + diags(np.ones(n, np.float32)))
+        u = np.zeros((n, B), np.float32)
+        u[weld] = vw
+        for _ in range(3):
+            u = M @ u
+        vw = u[weld]
+        top = np.argsort(-vw, axis=1)[:, :4]
+        tw = np.take_along_axis(vw, top, 1)
+        tw[tw < 0.01] = 0
+        tw /= tw.sum(1, keepdims=True)
+        top[tw == 0] = 0
+        rig.weights.append((top.astype(np.uint8), tw.astype(np.float32)))
+    return rig
+
+
+def _zones(s, rig, segs):
+    """Her vokselin uzvu ve omuz geçidi. Kol, gövdeden en dar temas yüzeyinden ayrılır (min-cut)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import breadth_first_order, maximum_flow
+    from scipy.spatial import cKDTree
+    info, H, n = rig.info, rig.info['H'], len(s.pos)
+    ix = rig.names.index
+    rest = [b for b, q in enumerate(rig.names) if not q.endswith(('Shoulder', 'Arm', 'Hand'))]
+    label = np.concatenate([np.full(len(segs[b]), 0 if not rig.names[b].endswith(('Leg', 'Foot', 'ToeBase'))
+                                    else 3 if rig.names[b].startswith('Left') else 4) for b in rest])
+    d_rest, hit = cKDTree(np.concatenate([segs[b] for b in rest])).query(s.pos)
+    z, gate = label[hit], np.zeros(n, bool)
+    sides = [q for q in ('Left', 'Right') if q not in info['template']]
+    if not sides:
+        return z, gate
+    thick = max(1.2 * s.h, 0.012 * H)
+    arm_seg, src, d_side = {}, np.zeros(n, bool), {}
+    for q in sides:
+        up = segs[ix(q + 'Arm')]
+        arm_seg[q] = np.concatenate([up[int(0.4 * len(up)):], segs[ix(q + 'ForeArm')], segs[ix(q + 'Hand')]])
+        d_side[q] = cKDTree(arm_seg[q]).query(s.pos)[0]
+        leg = cKDTree(np.concatenate([segs[ix(q + 'UpLeg')], segs[ix(q + 'Leg')]])).query(s.pos)[0]
+        r_leg = abs(rig.joints[ix(q + 'UpLeg')][0] - rig.joints[0][0])
+        src |= (d_side[q] < thick) & (d_side[q] < d_rest) & (leg > 1.1 * r_leg)
+    dst = (d_rest < 2 * thick) & ~src & (d_rest < np.min([d_side[q] for q in sides], axis=0))
+    if not src.any() or not dst.any():
+        info['template'].extend(sides)
+        return z, gate
+    rows, cols = [], []
+    for o in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+        j = s.index[tuple((s.ijk + o).T)]
+        ok = j >= 0
+        rows += [np.flatnonzero(ok), j[ok]]
+        cols += [j[ok], np.flatnonzero(ok)]
+    i, j = np.concatenate(rows), np.concatenate(cols)
+    si, di = np.flatnonzero(src), np.flatnonzero(dst)
+    val = np.concatenate([np.ones(len(i), np.int32), np.full(len(si) + len(di), 10_000, np.int32)])
+    cap = coo_matrix((val, (np.concatenate([i, np.full(len(si), n), di]),
+                            np.concatenate([j, si, np.full(len(di), n + 1)]))), (n + 2, n + 2)).tocsr()
+    left = cap - maximum_flow(cap, n, n + 1).flow
+    left.data[left.data <= 0] = 0
+    left.eliminate_zeros()
+    on = np.zeros(n + 2, bool)
+    on[breadth_first_order(left, n, return_predecessors=False)] = True
+    on = on[:n]
+    near = np.argmin([d_side[q] for q in sides], axis=0)
+    tree = cKDTree(s.pos)
+    for k, q in enumerate(sides):
+        mine = on & (near == k)
+        hand = segs[ix(q + 'Hand')]
+        dh, vh = tree.query(hand[:int(0.6 * len(hand)) + 1])
+        if not mine.any() or mine[vh[dh < 1.5 * s.h]].mean() < 0.5:
+            info['template'].append(q)                  # el bacağa gömülü: kolu ayırma, gövdeyle oynat
+            continue
+        z[mine] = 1 if q == 'Left' else 2
+        length = sum(np.linalg.norm(rig.tails[ix(q + e)] - rig.joints[ix(q + e)]) for e in ('Arm', 'ForeArm', 'Hand'))
+        radius = np.sqrt(mine.sum() * s.h ** 3 / (np.pi * length))
+        up = segs[ix(q + 'Arm')]
+        gate |= cKDTree(up[:max(1, int(0.55 * len(up)))]).query(s.pos)[0] < 1.3 * radius + s.h
+    return z, gate
+
+
+def _tear(p, weld, vw, zone, gate, apart):
+    """Kaynamış temas yerlerinde (el-kalça gibi) yüzeyi ayırır; kol kalkınca perde gibi gerilmez.
+
+    Sınırdaki üçgen çoğunluğun tarafında kalır, karşı köşesi kopyalanır; dinlenme duruşu değişmez.
+    """
+    fz, fg, y = zone[p.f], gate[p.f], p.v[p.f][:, :, 1].min(1)
+    ab, bc, ca = (apart(fz[:, i], fz[:, j], fg[:, i], fg[:, j], y) for i, j in ((0, 1), (1, 2), (2, 0)))
+    bad = np.flatnonzero(ab | bc | ca)
+    if not len(bad):
+        return weld, vw
+    # Öteki ikisinden ayrı duran köşe azınlıktır; üçü de ayrıysa ilk ikisi kopyalanır.
+    odd = np.stack([ab[bad] & ca[bad], ab[bad] & bc[bad], bc[bad] & ca[bad]], 1)
+    none = ~odd.any(1)
+    odd[none] = np.stack([ab[bad], bc[bad], ca[bad]], 1)[none]
+    odd[odd.all(1)] = [True, True, False]
+    rows, cols = np.nonzero(odd)
+    keep = np.argmin(odd, axis=1)[rows]                 # çoğunluktan bir köşe
+    old, ref = p.f[bad[rows], cols], p.f[bad[rows], keep]
+    key = weld[old] * 8 + zone[ref]
+    vkey = old * 8 + zone[ref]
+    _, first, inv = np.unique(vkey, return_index=True, return_inverse=True)
+    _, winv = np.unique(key, return_inverse=True)
+    p.f = p.f.copy()
+    p.f[bad[rows], cols] = len(p.v) + inv.ravel()
+    weld = np.r_[weld, weld.max() + 1 + winv.ravel()[first]]
+    vw = np.concatenate([vw, vw[ref[first]]])
+    p.v = np.concatenate([p.v, p.v[old[first]]])
+    p.uv = None if p.uv is None else np.concatenate([p.uv, p.uv[old[first]]])
+    p.color = None if p.color is None else np.concatenate([p.color, p.color[old[first]]])
+    p.material['doubleSided'] = True
+    return weld, vw
+
+
+def rig_human(parts):
+    v = np.concatenate([p.v for p in parts])
+    off = np.cumsum([0] + [len(p.v) for p in parts[:-1]])
+    f = np.concatenate([p.f + o for p, o in zip(parts, off)])
+    s = Solid(v, f)
+    return _bind(parts, s, _find_human(s))
+
+
+def rig_object(parts):
+    lo, hi = _extent(parts)
+    base = np.array([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2])
+    rig = Rig(['Kok', 'Govde'], [None, 0], np.array([base, base]),
+              np.array([base + [0, 1e-3, 0], [base[0], hi[1], base[2]]]), 'Nesne',
+              info=dict(H=float(hi[1] - lo[1]) or 1.0))
+    rig.weights = []
+    for p in parts:
+        j, w = np.zeros((len(p.v), 4), np.uint8), np.zeros((len(p.v), 4), np.float32)
+        j[:, 0], w[:, 0] = 1, 1
+        rig.weights.append((j, w))
+    return rig
+
+
+# -------------------------------------------------------------- animasyon
+
+def _quat(axis, angle):
+    a = np.asarray(axis, float)
+    return np.r_[a / np.linalg.norm(a) * np.sin(angle / 2), np.cos(angle / 2)]
+
+
+def _mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return np.array([aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+                     aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz])
+
+
+def _inv(q):
+    return q * [-1, -1, -1, 1]
+
+
+def _rot(q, v):
+    t = 2 * np.cross(q[:3], v)
+    return v + q[3] * t + np.cross(q[:3], t)
+
+
+def _arc(a, b):
+    """a yönünü b yönüne taşıyan en kısa dönüş."""
+    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
+    c = float(a @ b)
+    if c < -0.9999:
+        return _quat(np.cross(a, [0, 0, 1.0]) if abs(a[2]) < 0.9 else [1, 0, 0], np.pi)
+    q = np.r_[np.cross(a, b), 1 + c]
+    return q / np.linalg.norm(q)
+
+
+X, Y, Z = np.eye(3)
+ID = np.array([0, 0, 0, 1.0])
+
+
+def _human_pose(rig, clip, t):
+    """t: 0..1 döngü. Dünya yönlerini döndürür; böylece T, A ve kollar aşağı duruşlarda aynı çalışır."""
+    tau = 2 * np.pi * t
+    s, c = np.sin, np.cos
+    i = rig.info
+    H = i['H']
+    ix = rig.names.index
+    arm_len = np.linalg.norm(rig.joints[ix('LeftHand')] - rig.joints[ix('LeftArm')])
+    gap = i['half_w'] + 0.035 * H - abs(rig.joints[ix('LeftArm')][0] - rig.joints[ix('Hips')][0])
+    out = float(np.clip(np.arctan2(gap, 0.6 * arm_len), 0.14, 0.8))   # kol gövdeye girmesin
+
+    # Varsayılan: ayakta, kollar yanda. Açılar (yana, öne) radyan.
+    arm = {1: [out, 0.0], -1: [out, 0.0]}
+    fore = {1: [out * 0.8, 0.15], -1: [out * 0.8, 0.15]}
+    leg = {1: [0.03, 0.0], -1: [0.03, 0.0]}
+    knee = {1: 0.0, -1: 0.0}
+    foot = {1: 0.0, -1: 0.0}
+    hips, spine, chest, head = [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]   # (eğ-öne, dön, yana yat)
+    move = np.zeros(3)
+    air = 0.0
+
+    if clip == 'Bekleme':
+        chest[0] = 0.025 * s(tau)
+        head[0] = -0.02 * s(tau)
+        head[1] = 0.08 * s(tau)
+        for k in (1, -1):
+            arm[k][0] += 0.02 * s(tau)
+        move[0] = 0.006 * H * s(tau)
+        leg[1][0] += -0.012 * s(tau)
+        leg[-1][0] += 0.012 * s(tau)
+    elif clip in ('Yürüme', 'Koşma'):
+        run = clip == 'Koşma'
+        swing, lift, push = (0.75, 1.5, 0.35) if run else (0.42, 0.95, 0.10)
+        for k in (1, -1):
+            ph = tau + (0 if k == 1 else np.pi)
+            leg[k] = [0.02, swing * s(ph) + (0.12 if run else 0.03)]
+            # Bacak öne gelirken (cos>0) diz bükülür, basarken düzleşir.
+            knee[k] = push + lift * max(0.0, c(ph + 0.25)) ** 1.5
+            foot[k] = -0.30 * max(0, s(ph + 0.4)) + 0.45 * max(0, -s(ph + 0.2))
+            arm[k][1] = -(0.8 if run else 0.45) * s(ph)
+            fore[k] = [out * 0.5, arm[k][1] + (1.45 if run else 0.35)]
+        hips[1] = 0.10 * s(tau) * (1.4 if run else 1)
+        chest[1] = -0.2 * s(tau) * (1.3 if run else 1)
+        spine[0] = 0.14 if run else 0.03
+        head[1] = 0.08 * s(tau)
+        head[0] = -0.08 if run else 0
+        hips[2] = 0.03 * c(tau)
+        air = 0.05 * H * max(0, c(2 * tau + 0.6)) if run else 0
+    elif clip == 'El sallama':
+        k = 1 if 'Right' in i['template'] else -1
+        on = min(1, 4 * t, 4 * (1 - t))
+        on = on * on * (3 - 2 * on)
+        arm[k] = [out + on * (1.75 - out), 0.15 * on]
+        fore[k] = [out * 0.8 + on * (2.95 - out * 0.8 + 0.38 * s(4 * tau)), 0.15]
+        head[2] = 0.08 * on
+        chest[2] = 0.04 * on
+        chest[0] = 0.02 * s(tau)
+    elif clip == 'Zıplama':
+        key = np.array([0, .18, .32, .5, .68, .80, 1])
+        crouch = np.interp(t, key, [0, 1, 0, .25, 0, .8, 0])
+        rise = float(np.clip((t - .32) / .36, 0, 1))
+        air = 0.28 * H * 4 * rise * (1 - rise)
+        swingup = np.interp(t, key, [0, -.7, 1.9, 2.3, 1.2, .2, 0])
+        for k in (1, -1):
+            leg[k][1] = 0.75 * crouch
+            knee[k] = 1.45 * crouch
+            foot[k] = 0.5 * np.interp(t, [.28, .36, .6, .68], [0, 1, 1, 0])
+            arm[k][1] = swingup
+            fore[k] = [out * 0.8, swingup + 0.3]
+        spine[0] = 0.35 * crouch
+        head[0] = -0.2 * crouch
+    elif clip == 'Dans':
+        b = 2 * tau                                     # iki vuruşluk salınım
+        for k in (1, -1):
+            up = 0.5 + 0.5 * s(tau) * k
+            arm[k] = [0.9 + 0.9 * up, 0.35]
+            fore[k] = [1.5 + 1.5 * up, 0.5 + 0.2 * s(b)]
+            bend = 0.22 + 0.18 * c(b)
+            leg[k] = [0.14, bend]
+            knee[k] = 2 * bend
+        hips[2] = 0.13 * s(tau)
+        hips[1] = 0.25 * s(tau)
+        spine[2] = -0.10 * s(tau)
+        chest[2] = -0.08 * s(tau)
+        chest[1] = -0.3 * s(tau)
+        head[2] = 0.10 * s(tau)
+        move[0] = 0.045 * H * s(tau)
+
+    def euler(e):
+        return _mul(_quat(Y, e[1]), _mul(_quat(X, e[0]), _quat(Z, e[2])))
+
+    def limb(side, e):                                  # aşağı bakan yönü yana ve öne çevir
+        d = np.array([side * s(e[0]), -c(e[0]), 0.0])
+        return _rot(_quat(X, -e[1]), d)
+
+    G, L = {}, {}
+    for b, name in enumerate(rig.names):
+        par = rig.parent[b]
+        pg = ID if par is None else G[par]
+        rest = rig.tails[b] - rig.joints[b]
+        side = 1 if name.startswith('Left') else -1
+        # facing=-1 ise model -Z'ye bakar: sahneyi Y çevresinde 180 derece dönmüş say.
+        flip = _quat(Y, np.pi) if i['facing'] < 0 else ID
+        ss = side
+
+        def aim(d, frame):
+            return _arc(rest, _rot(frame, _rot(flip, d)))
+
+        def local(e):
+            return _mul(_mul(flip, euler(e)), _inv(flip))
+        if name == 'Hips':
+            g = local(hips)
+        elif name in ('Spine', 'Spine1', 'Neck', 'Head'):
+            e = {'Spine': spine, 'Spine1': chest, 'Neck': np.array(head) / 2, 'Head': np.array(head) / 2}[name]
+            g = _mul(pg, local(e))
+        elif name.endswith('Shoulder'):
+            lift = max(0.0, arm[ss][0] - 1.2) * 0.25    # kol omuzdan yukarı kalkınca köprücük de kalkar
+            g = _mul(pg, _mul(_mul(flip, _quat(Z, ss * lift)), _inv(flip)))
+        elif name.endswith(('Arm', 'Hand')) and name[:4 if side > 0 else 5] in i['template']:
+            g = pg                                      # kol gövdeye kaynamış: gövdeyle birlikte hareket et
+        elif name.endswith('ForeArm'):
+            g = aim(limb(ss, fore[ss]), G[rig.names.index('Spine1')])
+        elif name.endswith('Arm'):
+            g = aim(limb(ss, arm[ss]), G[rig.names.index('Spine1')])
+        elif name.endswith('UpLeg'):
+            g = aim(limb(ss, leg[ss]), ID)
+        elif name.endswith('Leg'):
+            g = aim(limb(ss, [leg[ss][0], leg[ss][1] - knee[ss]]), ID)
+        elif name.endswith('Foot'):
+            g = local([foot[ss], 0, 0])
+        elif name.endswith('ToeBase'):
+            g = _mul(pg, local([-0.6 * max(0, foot[ss]), 0, 0]))
+        else:
+            g = pg
+        G[b] = g
+        q = _mul(_inv(pg), g)
+        L[b] = q / np.linalg.norm(q)
+
+    # Ayağı yere bas: en alçak ayak dinlenme yüksekliğinde kalsın.
+    pos = {}
+    for b in range(len(rig.names)):
+        par = rig.parent[b]
+        pos[b] = rig.joints[b] if par is None else pos[par] + _rot(G[par], rig.joints[b] - rig.joints[par])
+    lowest = np.inf
+    for n in ('Left', 'Right'):
+        fb, tb = ix(n + 'Foot'), ix(n + 'ToeBase')
+        heel = pos[fb] + _rot(G[fb], np.array([0, i['y0'] - rig.joints[fb][1], -0.03 * H * i['facing']]))
+        tip = rig.tails[tb].copy()
+        tip[1] = i['y0']
+        toe = pos[tb] + _rot(G[tb], tip - rig.joints[tb])
+        ball = rig.joints[tb].copy()
+        ball[1] = i['y0']
+        lowest = min(lowest, heel[1], toe[1], (pos[tb] + _rot(G[tb], ball - rig.joints[tb]))[1])
+    move[1] = i['y0'] - lowest + air
+    return L, rig.joints[0] + move
+
+
+DURATION = {'Bekleme': 3.0, 'Yürüme': 1.1, 'Koşma': 0.7, 'El sallama': 2.5, 'Zıplama': 1.5, 'Dans': 2.0}
+
+
+def animate(rig, first):
+    """Uygun bütün klipleri üretir; `first` listenin başına konur."""
+    clips = []
+    names = HUMAN_CLIPS if rig.kind == 'İnsan' else OBJECT_CLIPS
+    if len(rig.info.get('template', ())) == 2:
+        names = [n for n in names if n != 'El sallama']
+    for clip in sorted(names, key=lambda n: n != first):
+        if rig.kind == 'İnsan':
+            n = round(DURATION[clip] * FPS)
+            times = np.arange(n + 1) / FPS
+            frames = [_human_pose(rig, clip, k / n) for k in range(n + 1)]
+            tracks = []
+            for b in range(len(rig.names)):
+                q = np.array([fr[0][b] for fr in frames])
+                for k in range(1, len(q)):              # ara değerde uzun yoldan dönmesin
+                    if q[k] @ q[k - 1] < 0:
+                        q[k] = -q[k]
+                tracks.append((b, 'rotation', q))
+            tracks.append((0, 'translation', np.array([fr[1] for fr in frames])))
+        else:
+            H = rig.info['H']
+            dur = {'Dönme': 4.0, 'Süzülme': 3.0, 'Zıplama': 1.2}[clip]
+            n = round(dur * FPS)
+            times = np.arange(n + 1) / FPS
+            t = np.arange(n + 1) / n
+            zero = np.zeros_like(t)
+            if clip == 'Dönme':
+                tracks = [(1, 'rotation', np.c_[zero, np.sin(np.pi * t), zero, np.cos(np.pi * t)])]
+            elif clip == 'Süzülme':
+                a = 0.06 * np.sin(2 * np.pi * t) / 2
+                tracks = [(1, 'translation', np.c_[zero, 0.06 * H * (1 - np.cos(2 * np.pi * t)), zero]),
+                          (1, 'rotation', np.c_[zero, zero, np.sin(a), np.cos(a)])]
+            else:
+                u = np.clip((t - 0.2) / 0.6, 0, 1)
+                sq = np.interp(t, [0, .12, .24, .5, .76, .88, 1], [1, .82, 1.08, 1, 1.08, .85, 1])
+                tracks = [(1, 'translation', np.c_[zero, 0.35 * H * 4 * u * (1 - u), zero]),
+                          (1, 'scale', np.c_[1 / np.sqrt(sq), sq, 1 / np.sqrt(sq)])]
+        clips.append((clip, times, tracks))
+    return clips
+
+
+# -------------------------------------------------------- dışa aktarma
+
+def write_glb(parts, path, rig=None, clips=()):
+    doc = {'asset': {'version': '2.0', 'generator': 'NOVA 3D AI V3'}, 'scene': 0, 'scenes': [{'nodes': []}],
+           'nodes': [], 'meshes': [{'name': 'NOVA', 'primitives': []}], 'accessors': [], 'bufferViews': [],
+           'buffers': [{}], 'materials': []}
+    blob = bytearray()
+
+    def view(data, target=None):
+        blob.extend(b'\0' * (-len(blob) % 4))
+        bv = {'buffer': 0, 'byteOffset': len(blob), 'byteLength': len(data)}
+        if target:
+            bv['target'] = target
+        blob.extend(data)
+        doc['bufferViews'].append(bv)
+        return len(doc['bufferViews']) - 1
+
+    def accessor(a, kind, target=None, bounds=False, normalized=False):
+        a = np.ascontiguousarray(a)
+        comp = {'float32': 5126, 'uint32': 5125, 'uint16': 5123, 'uint8': 5121}[a.dtype.name]
+        acc = {'bufferView': view(a.tobytes(), target), 'componentType': comp, 'count': len(a), 'type': kind}
+        if normalized:
+            acc['normalized'] = True
+        if bounds:
+            flat = a.reshape(len(a), -1)
+            acc['min'], acc['max'] = flat.min(0).tolist(), flat.max(0).tolist()
+        doc['accessors'].append(acc)
+        return len(doc['accessors']) - 1
+
+    images = {}
+
+    def texture(img, alpha):
+        key = (id(img), alpha)
+        if key not in images:
+            buf = io.BytesIO()
+            if alpha and 'A' in img.getbands():
+                img.save(buf, 'PNG')
+                mime = 'image/png'
+            else:
+                img.convert('RGB').save(buf, 'JPEG', quality=88)
+                mime = 'image/jpeg'
+            doc.setdefault('images', []).append({'bufferView': view(buf.getvalue()), 'mimeType': mime})
+            doc.setdefault('samplers', [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}])
+            doc.setdefault('textures', []).append({'source': len(doc['images']) - 1, 'sampler': 0})
+            images[key] = len(doc['textures']) - 1
+        return {'index': images[key]}
+
+    lo, hi = _extent(parts)
+    diag = float(np.linalg.norm(hi - lo)) or 1.0
+    for n, p in enumerate(parts):
+        at = {'POSITION': accessor(p.v.astype(np.float32), 'VEC3', 34962, bounds=True),
+              'NORMAL': accessor(_normals(p.v, p.f, _weld(p.v, diag * 1e-6)).astype(np.float32), 'VEC3', 34962)}
+        m, src = {}, p.material
+        pbr = {'baseColorFactor': src.get('baseColorFactor', [1, 1, 1, 1] if p.uv is not None or p.color is not None
+                                          else [0.72, 0.72, 0.74, 1]),
+               'metallicFactor': src.get('metallicFactor', 1.0 if 'metallicRoughnessTexture' in src else 0.0),
+               'roughnessFactor': src.get('roughnessFactor', 1.0 if 'metallicRoughnessTexture' in src else 0.7)}
+        if p.uv is not None:
+            at['TEXCOORD_0'] = accessor(np.c_[p.uv[:, 0], 1 - p.uv[:, 1]].astype(np.float32), 'VEC2', 34962)
+            alpha = 'alphaMode' in src
+            for key in ('baseColorTexture', 'metallicRoughnessTexture'):
+                if key in src:
+                    pbr[key] = texture(src[key], alpha and key == 'baseColorTexture')
+            for key in ('normalTexture', 'occlusionTexture', 'emissiveTexture'):
+                if key in src:
+                    m[key] = texture(src[key], False)
+        if p.color is not None:
+            at['COLOR_0'] = accessor(p.color.astype(np.uint8), 'VEC4', 34962, normalized=True)
+        m['pbrMetallicRoughness'] = pbr
+        for key in ('alphaMode', 'doubleSided', 'emissiveFactor'):
+            if key in src:
+                m[key] = src[key]
+        if src.get('alphaMode') == 'MASK' and 'alphaCutoff' in src:
+            m['alphaCutoff'] = src['alphaCutoff']
+        doc['materials'].append(m)
+        if rig:
+            at['JOINTS_0'] = accessor(rig.weights[n][0], 'VEC4', 34962)
+            at['WEIGHTS_0'] = accessor(rig.weights[n][1], 'VEC4', 34962)
+        idx = p.f.ravel().astype(np.uint16 if len(p.v) < 65535 else np.uint32)
+        doc['meshes'][0]['primitives'].append(
+            {'attributes': at, 'indices': accessor(idx, 'SCALAR', 34963), 'material': n, 'mode': 4})
+
+    node = {'name': 'NOVA_Model', 'mesh': 0}
+    if rig:
+        for b, name in enumerate(rig.names):
+            par = rig.parent[b]
+            off = rig.joints[b] - (0 if par is None else rig.joints[par])
+            nd = {'name': name, 'translation': [float(x) for x in off]}
+            kids = [k for k, q in enumerate(rig.parent) if q == b]
+            if kids:
+                nd['children'] = kids
+            doc['nodes'].append(nd)
+        ibm = np.tile(np.eye(4, dtype=np.float32), (len(rig.names), 1, 1))
+        ibm[:, :3, 3] = -rig.joints
+        doc['skins'] = [{'joints': list(range(len(rig.names))), 'skeleton': 0,
+                         'inverseBindMatrices': accessor(ibm.transpose(0, 2, 1).reshape(-1, 16), 'MAT4')}]
+        node['skin'] = 0
+        doc['scenes'][0]['nodes'].append(0)
+    doc['nodes'].append(node)
+    doc['scenes'][0]['nodes'].append(len(doc['nodes']) - 1)
+
+    for name, times, tracks in clips:
+        ta = accessor(times.astype(np.float32), 'SCALAR', bounds=True)
+        an = {'name': name, 'samplers': [], 'channels': []}
+        for b, prop, val in tracks:
+            an['samplers'].append({'input': ta, 'interpolation': 'LINEAR',
+                                   'output': accessor(val.astype(np.float32), 'VEC4' if prop == 'rotation' else 'VEC3')})
+            an['channels'].append({'sampler': len(an['samplers']) - 1, 'target': {'node': b, 'path': prop}})
+        doc.setdefault('animations', []).append(an)
+
+    blob.extend(b'\0' * (-len(blob) % 4))
+    doc['buffers'][0]['byteLength'] = len(blob)
+    js = json.dumps(doc, separators=(',', ':'), ensure_ascii=False).encode()
+    js += b' ' * (-len(js) % 4)
+    with open(path, 'wb') as fh:
+        fh.write(struct.pack('<III', 0x46546C67, 2, 28 + len(js) + len(blob)))
+        fh.write(struct.pack('<II', len(js), 0x4E4F534A) + js)
+        fh.write(struct.pack('<II', len(blob), 0x004E4942))
+        fh.write(blob)
+    return Path(path)
+
+
+def write_stl(parts, path):
+    tri = np.concatenate([p.v[p.f] for p in parts]).astype(np.float32)
+    rec = np.zeros(len(tri), np.dtype([('n', '<f4', 3), ('t', '<f4', (3, 3)), ('a', '<u2')]))
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    rec['n'] = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)
+    rec['t'] = tri
+    with open(path, 'wb') as fh:
+        fh.write(b'NOVA 3D AI V3'.ljust(80, b' ') + struct.pack('<I', len(rec)))
+        fh.write(rec.tobytes())
+    return Path(path)
+
+
+def write_obj(parts, folder, stem='nova'):
+    """Dokusuzsa tek .obj; dokuluysa obj+mtl+resim içeren .zip."""
+    folder = Path(folder)
+    lo, hi = _extent(parts)
+    diag = float(np.linalg.norm(hi - lo)) or 1.0
+    obj, mtl, images, base, tbase = [f'# NOVA 3D AI V3\nmtllib {stem}.mtl\n'], [], {}, 1, 1
+    for n, p in enumerate(parts):
+        nm = _normals(p.v, p.f, _weld(p.v, diag * 1e-6))
+        obj.append(f'o parca{n}\n')
+        obj.append(''.join('v %.6f %.6f %.6f\n' % tuple(r) for r in p.v))
+        obj.append(''.join('vn %.4f %.4f %.4f\n' % tuple(r) for r in nm))
+        c = p.material.get('baseColorFactor', [1, 1, 1, 1] if p.uv is not None else [.72, .72, .74, 1])
+        mtl.append(f'newmtl m{n}\nKd {c[0]:.4f} {c[1]:.4f} {c[2]:.4f}\n')
+        f = p.f + base
+        obj.append(f'usemtl m{n}\n')
+        if p.uv is not None:
+            obj.append(''.join('vt %.6f %.6f\n' % tuple(r) for r in p.uv))
+            t = p.f + tbase
+            tbase += len(p.uv)
+            rows = np.stack([f, t, f], 2).reshape(-1, 9)
+            obj.append(''.join('f %d/%d/%d %d/%d/%d %d/%d/%d\n' % tuple(r) for r in rows))
+            img = p.material.get('baseColorTexture')
+            if img is not None:
+                buf = io.BytesIO()
+                img.convert('RGB').save(buf, 'JPEG', quality=92)
+                images[f'{stem}_doku{n}.jpg'] = buf.getvalue()
+                mtl.append(f'map_Kd {stem}_doku{n}.jpg\n')
+        else:
+            rows = np.repeat(f, 2, axis=1)
+            obj.append(''.join('f %d//%d %d//%d %d//%d\n' % tuple(r) for r in rows))
+        base += len(p.v)
+    if not images:
+        obj[0] = '# NOVA 3D AI V3\n'
+        text = ''.join(o for o in obj if not o.startswith('usemtl'))
+        out = folder / f'{stem}.obj'
+        out.write_text(text, encoding='utf-8')
+        return out
+    out = folder / f'{stem}-obj.zip'
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr(f'{stem}.obj', ''.join(obj))
+        z.writestr(f'{stem}.mtl', ''.join(mtl))
+        for k, data in images.items():
+            z.writestr(k, data)
+    return out
+
+
+# ------------------------------------------------------------ giriş noktası
+
+def convert(source, folder, fmt='GLB', size='Oyun', rig='Kemiksiz', clip='Durağan'):
+    """Modeli işler. (çıktı yolu, özet satırları) döndürür."""
+    parts = load(source)
+    before = faces_total(parts)
+    parts = optimize(parts, size)
+    after = faces_total(parts)
+    lo, hi = _extent(parts)                             # tabanı sıfıra oturt, yatayda ortala
+    shift = np.array([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2])
+    for p in parts:
+        p.v = p.v - shift
+
+    def num(n):
+        return f'{n:,}'.replace(',', '.')
+    notes = [f'Üçgen: {num(after)}' + (f' (önce {num(before)})' if after < before else '')]
+    if size == 'Orijinal' and after < before:
+        notes.append(f'Not: sunucu belleği yetsin diye {num(MAX_FACES)} üçgen sınırına indirildi.')
+    if any('baseColorTexture' in p.material for p in parts):
+        w = max(max(p.material['baseColorTexture'].size) for p in parts if 'baseColorTexture' in p.material)
+        notes.append(f'Doku: var, {w} px' if fmt != 'STL' else 'Doku: STL biçimi doku taşımaz')
+    else:
+        notes.append('Doku: yok')
+
+    folder = Path(folder)
+    if fmt == 'STL':
+        return write_stl(parts, folder / 'nova.stl'), notes
+    if fmt == 'OBJ':
+        return write_obj(parts, folder), notes
+
+    built, clips = None, ()
+    if rig == 'İnsan':
+        try:
+            built = rig_human(parts)
+            notes.append(f'İskelet: insan, {len(built.names)} kemik')
+            if built.info['template']:
+                notes.append('Not: kollar gövdeye bitişik çıktı, bu yüzden animasyonda gövdeyle birlikte hareket '
+                             'eder. Kolları gövdeden ayrı bir fotoğraf daha iyi sonuç verir.')
+            if not built.info['legs_apart']:
+                notes.append('Not: bacaklar bitişik, bacak kemikleri tahmini yerleştirildi.')
+        except ModelError as e:
+            notes.append(f'İnsan iskeleti kurulamadı ({e}); nesne iskeleti kullanıldı.')
+            built = rig_object(parts)
+    elif rig == 'Nesne':
+        built = rig_object(parts)
+        notes.append('İskelet: nesne, 2 kemik')
+    if built and clip != 'Durağan':
+        clips = animate(built, clip)
+        notes.append('Animasyonlar: ' + ', '.join(c[0] for c in clips))
+    return write_glb(parts, folder / 'nova.glb', built, clips), notes
