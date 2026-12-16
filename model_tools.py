@@ -617,6 +617,14 @@ def _find_human(s):
         return mid, d / np.linalg.norm(d)
     fits = {side: None if side in arms else fit_arm(side) for side in (1, -1)}
     template, fitted = [], []
+
+    def shoulder_y(x, side):
+        near = (np.abs(P[:, 0] - x) < 0.02 * H) & (P[:, 1] > sh_y - 0.06 * H) & (P[:, 1] < y0 + (neck + 0.06) * H)
+        if not near.any():
+            return sh_y
+        out = ((P[:, 0] - cx) * side > half_w) & (np.abs(P[:, 1] - (sh_y - 0.08 * H)) < 1.5 * s.h)     # üst kol kesiti
+        thick = np.ptp(P[out, 2]) / 2 if out.sum() > 8 else 0.045 * H
+        return float(np.clip(P[near, 1].max() - np.clip(thick, 0.03 * H, 0.075 * H), sh_y - 0.04 * H, sh_y + 0.07 * H))
     for side, name in ((int(facing), 'Left'), (-int(facing), 'Right')):
         src = arms.get(side)
         mirror = False
@@ -627,7 +635,8 @@ def _find_human(s):
             # Omuz eklemi: kol kökünden biraz içeride, omuz yüksekliğinde.
             inner = np.array([cx + np.sign(pit[0] - cx) * 0.75 * half_w, sh_y, J['Spine1'][2]])
             shoulder = 0.5 * pit + 0.5 * inner
-            shoulder[1] = min(max(shoulder[1], sh_y - 0.05 * H), sh_y + 0.04 * H)
+            real = side if not mirror else -side
+            shoulder[1] = shoulder_y(shoulder[0], real)
             reach = src['base'] + np.linalg.norm(shoulder - pit)
             el_d, wr_d = 0.577 * reach, 0.245 * reach
             elbow = src['ring'](min(el_d, src['base'] - 2 * s.h))
@@ -643,6 +652,7 @@ def _find_human(s):
             fitted.append(name)
             root = mid + d * ((sh_y - mid[1]) / d[1])
             root[0] = cx + on * np.clip(abs(root[0] - cx), 0.5 * half_w, 0.2 * H)
+            root[1] = shoulder_y(root[0], on)
             arm = arms[-side]['base'] + 0.08 * H if -side in arms else arm_len
             pts = [root + d * arm * k for k in (0, 0.42, 0.755, 1.0)]
             if other:
@@ -685,6 +695,9 @@ def _find_human(s):
                 arms=len(arms), template=template, neck_found=neck_found, fitted=fitted)
     return Rig(names, [None if q is None else names.index(q) for _, q in HUMAN_BONES],
                np.array([J[b] for b in names]), np.array([tails[b] for b in names]), 'İnsan', info=info)
+
+
+CORE, GATE, SMOOTH = 0.5, 2.4, 8        # gövde çekirdeği, omuz geçidi, ağırlık yumuşatma
 
 
 def _bind(parts, s, rig):
@@ -747,16 +760,30 @@ def _bind(parts, s, rig):
             d[far] = cKDTree(seg).query(s.pos[far])[0] + s.h
         dist[:, b] = d
     dist += 0.5 * s.h
-    # Omuz kemiği yalnızca yakın çevresini etkilesin.
-    for b, name in enumerate(rig.names):
-        if name.endswith('Shoulder'):
-            dist[:, b] *= 1.35
+    # Gövde ince bir çizgi değil, kalın bir çekirdektir: göğsün yanı kola değil gövdeye bağlı kalsın.
+    trunk = [rig.names.index(n) for n in ('Hips', 'Spine', 'Spine1')]
+    inner = dist[:, trunk]
+    inner = (inner.min(1, keepdims=True) / inner) ** 5
+    inner /= inner.sum(1, keepdims=True)
+    hips, neck = rig.joints[trunk[0]], rig.joints[rig.names.index('Neck')]
+    root = np.mean([abs(rig.joints[rig.names.index(n + 'Arm')][0] - hips[0]) for n in ('Left', 'Right')])
+    core = (z == 0) & (np.abs(s.pos[:, 0] - hips[0]) < CORE * root) \
+        & (s.pos[:, 1] > hips[1]) & (s.pos[:, 1] < neck[1] - 0.02 * info['H'])
+    if core.any():
+        thick = s.distance(np.flatnonzero(core), g) + 0.5 * s.h
+        thick = np.where(np.isfinite(thick), thick, dist[:, trunk].min(1))
+        thick = np.minimum(thick, dist[:, trunk].min(1))
+    else:
+        thick = dist[:, trunk].min(1)
+    dist[:, trunk] = thick[:, None]
     w = (dist.min(1, keepdims=True) / dist) ** 5
+    body = w[:, trunk[0]].copy()                        # üçü aynı uzaklıkta: tek grup sayılır
+    w[:, trunk] = body[:, None] * inner
     w /= w.sum(1, keepdims=True)
     adj = g + g.T
     adj.data[:] = 1
     smooth = diags(1 / (np.asarray(adj.sum(1)).ravel() + 1)) @ (adj + diags(np.ones(adj.shape[0])))
-    for _ in range(2):
+    for _ in range(SMOOTH):
         w = smooth @ w
 
     rig.weights = []
@@ -853,7 +880,7 @@ def _zones(s, rig, segs):
         length = sum(np.linalg.norm(rig.tails[ix(q + e)] - rig.joints[ix(q + e)]) for e in ('Arm', 'ForeArm', 'Hand'))
         radius = np.sqrt(mine.sum() * s.h ** 3 / (np.pi * length))
         up = segs[ix(q + 'Arm')]
-        gate |= cKDTree(up[:max(1, int(0.55 * len(up)))]).query(s.pos)[0] < 1.3 * radius + s.h
+        gate |= cKDTree(up[:max(1, int(0.55 * len(up)))]).query(s.pos)[0] < GATE * radius + 2 * s.h
     return z, gate
 
 
@@ -1285,7 +1312,7 @@ def _human_pose(rig, clip, t):
         k = 1 if 'Right' in i['template'] else -1
         on = min(1, 4 * t, 4 * (1 - t))
         on = on * on * (3 - 2 * on)
-        arm[k] = [out + on * (1.75 - out), 0.15 * on]
+        arm[k] = [out + on * (1.4 - out), 0.15 * on]
         fore[k] = [out * 0.8 + on * (2.95 - out * 0.8 + 0.38 * s(4 * tau)), 0.15]
         grip[k] = [0.35 - on * (0.33 - 0.10 * s(4 * tau + 0.5 * n)) for n in range(5)]
         head[2] = 0.08 * on
@@ -1308,7 +1335,7 @@ def _human_pose(rig, clip, t):
         crouch = np.interp(t, key, [0, 1, 0, .25, 0, .8, 0])
         rise = float(np.clip((t - .32) / .36, 0, 1))
         air = 0.28 * H * 4 * rise * (1 - rise)
-        swingup = np.interp(t, key, [0, -.7, 1.9, 2.3, 1.2, .2, 0])
+        swingup = np.interp(t, key, [0, -.6, 1.6, 2.0, 1.1, .2, 0])
         for k in (1, -1):
             leg[k][1] = 0.75 * crouch
             knee[k] = 1.45 * crouch
@@ -1322,7 +1349,7 @@ def _human_pose(rig, clip, t):
         b = 2 * tau                                     # iki vuruşluk salınım
         for k in (1, -1):
             up = 0.5 + 0.5 * s(tau) * k
-            arm[k] = [0.9 + 0.9 * up, 0.35]
+            arm[k] = [0.85 + 0.65 * up, 0.35]
             fore[k] = [1.5 + 1.5 * up, 0.5 + 0.2 * s(b)]
             bend = 0.22 + 0.18 * c(b)
             grip[k] = 0.45 + 0.45 * s(b + (0 if k == 1 else np.pi))
@@ -1374,7 +1401,8 @@ def _human_pose(rig, clip, t):
             e = {'Spine': spine, 'Spine1': chest, 'Neck': np.array(head) / 2, 'Head': np.array(head) / 2}[name]
             g = _mul(pg, local(e))
         elif name.endswith('Shoulder'):
-            lift = max(0.0, arm[ss][0] - 1.2) * 0.25    # kol omuzdan yukarı kalkınca köprücük de kalkar
+            raised = np.arccos(np.clip(np.cos(arm[ss][0]) * np.cos(arm[ss][1]), -1, 1))
+            lift = 0.28 * max(0.0, raised - 0.45)       # kol kalktıkça köprücük de kalkar
             g = _mul(pg, _mul(_mul(flip, _quat(Z, ss * lift)), _inv(flip)))
         elif name.endswith(('Arm', 'Hand')) and name[:4 if side > 0 else 5] in i['template']:
             g = pg                                      # kol gövdeye kaynamış: gövdeyle birlikte hareket et
@@ -1415,7 +1443,7 @@ def _human_pose(rig, clip, t):
     return L, rig.joints[0] + move
 
 
-DURATION = {'Parmaklar': 5.0, 'Bekleme': 3.0, 'Yürüme': 1.1, 'Koşma': 0.7, 'El sallama': 2.5, 'Zıplama': 1.5, 'Dans': 2.0}
+DURATION = {'Parmaklar': 5.0, 'Bekleme': 3.0, 'Yürüme': 1.1, 'Koşma': 0.7, 'El sallama': 3.2, 'Zıplama': 1.5, 'Dans': 2.0}
 
 
 def animate(rig, first):
