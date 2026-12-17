@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>NOVA Stüdyo</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<meta name="robots" content="noindex">
+<style>
+:root{color-scheme:dark;--desk:#191a1d;--well:#24262b;--line:#34373e;--ink:#f3f1ec;--soft:#aeb2bb;--paper:#f3f1ec;--dark:#191a1d;--tape:#ff8a3d}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--desk);color:var(--ink);font:15px/1.45 system-ui,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent}
+main{height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto auto}
+h2,p{margin:0}
+[hidden]{display:none!important}
+#stage{position:relative;overflow:hidden;transition:background .3s}
+#stage canvas{position:absolute;inset:0;width:100%!important;height:100%!important;touch-action:none;display:block}
+#msg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:32px;color:var(--ink);text-wrap:balance}
+#msg[data-on=light]{color:#26282c}
+#news{position:absolute;left:10px;right:10px;top:10px;display:grid;gap:6px;justify-items:start;pointer-events:none}
+#news p{background:rgba(25,26,29,.9);border-radius:8px;padding:9px 12px;max-width:100%;overflow-wrap:anywhere}
+#busy{border-left:4px solid var(--tape)}
+#fail{pointer-events:auto}
+#view{position:absolute;left:8px;right:8px;bottom:8px;display:flex;justify-content:space-between;pointer-events:none}
+#view button{pointer-events:auto;background:rgba(25,26,29,.82);min-height:40px;padding:0 12px;font-size:14px}
+button,.pick{font:600 15px/1.2 system-ui,sans-serif;color:var(--ink);background:var(--well);border:0;min-height:44px;padding:0 14px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-align:center}
+button:focus-visible,.pick:focus-within{outline:2px solid var(--tape);outline-offset:2px}
+button:disabled{opacity:.45}
+button[aria-pressed=true]{background:var(--paper);color:var(--dark)}
+#view button[aria-pressed=true]{background:var(--paper)}
+.go{background:var(--tape);color:#1b0f05;width:100%;min-height:48px}
+section{height:226px;overflow-y:auto;scrollbar-width:none;padding:14px 14px 10px;display:grid;grid-auto-rows:max-content;gap:10px;align-content:start;border-top:1px solid var(--line)}
+section p{color:var(--soft);font-size:14px}
+.seg{display:flex;gap:6px}
+.seg button{flex:1 1 0;padding:0 6px}
+.run{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:0 -14px;padding:0 14px}
+.run button{flex:0 0 auto}
+.wrap{display:flex;flex-wrap:wrap;gap:6px}
+.job{display:flex;gap:8px}
+.job .go{width:auto;flex:0 0 auto;min-height:56px;padding:0 18px}
+.pick{position:relative;overflow:hidden;flex:1 1 0;background:none;border:1.5px dashed #5b5f69;min-height:56px;justify-content:flex-start;padding:5px 14px 5px 5px;font-weight:500;text-align:left}
+.pick input{position:absolute;inset:0;opacity:0;width:100%;height:100%;font-size:0}
+.pick img,.pick i{width:44px;height:44px;border-radius:5px;object-fit:cover;background:var(--well);flex:none}
+.pick span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rolls button{flex:1 1 0;flex-direction:column;gap:6px;padding:7px 2px;font-size:13px;font-weight:500}
+.rolls i{width:100%;max-width:58px;height:18px;border-radius:4px;border:1px solid rgba(0,0,0,.35)}
+nav{display:flex;background:var(--desk);border-top:1px solid var(--line);padding:0 4px env(safe-area-inset-bottom)}
+nav button{flex:1 1 auto;background:none;border-radius:0;padding:0 4px;min-height:50px;font-size:14px;font-weight:500;color:var(--soft)}
+nav button[aria-selected=true]{color:var(--ink);font-weight:700;box-shadow:inset 0 3px 0 var(--tape)}
+nav button:focus-visible{outline-offset:-3px}
+@media (orientation:landscape) and (max-height:520px){
+  main{grid-template:minmax(0,1fr) auto/minmax(0,1fr) 340px}
+  #stage{grid-row:1/3}section{height:auto;border-left:1px solid var(--line);border-top:0}
+  nav{grid-column:2;border-left:1px solid var(--line)}nav button{font-size:13px;padding:0 2px}
+}
+@media (prefers-reduced-motion:reduce){#stage{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <div id="stage">
+    <div id="msg" role="status">Stüdyo açılıyor</div>
+    <div id="news" aria-live="polite"><p id="busy" hidden></p><p id="fail" hidden></p></div>
+    <div id="view" hidden><button id="spin" aria-pressed="false">Döndür</button><button id="front">Önden</button></div>
+  </div>
+
+  <section id="p-uret" role="tabpanel" aria-label="Üret">
+    <div class="job"><label class="pick" id="pick-uret"><i></i><span>Fotoğraf seç</span><input type="file" accept="image/*"></label><button class="go" id="uret" disabled>Üret</button></div>
+    <div class="run" data-set="mode" role="group" aria-label="Üretim servisi"></div>
+    <div class="seg" data-set="quality" role="group" aria-label="Kalite"></div>
+    <p id="about"></p>
+  </section>
+
+  <section id="p-doku" role="tabpanel" aria-label="Doku" hidden>
+    <p>Yüz ya da kıyafet bulanıksa, modeli üretirken kullandığın fotoğrafı seç. Ayrıntılar modelin üstüne işlenir, GPU harcanmaz.</p>
+    <div class="job"><label class="pick" id="pick-duzelt"><i></i><span>Fotoğraf seç</span><input type="file" accept="image/*"></label><button class="go" id="duzelt" disabled>Düzelt</button></div>
+  </section>
+
+  <section id="p-kemik" role="tabpanel" aria-label="Kemik" hidden>
+    <div class="seg" data-set="rig" role="group" aria-label="İskelet"></div>
+    <button class="go" data-apply hidden>Modele uygula</button>
+    <div class="seg" id="bonetools" hidden><button id="bones" aria-pressed="false">Kemikleri göster</button><button id="hand" aria-pressed="false">Ele bak</button></div>
+    <p id="rignote"></p>
+  </section>
+
+  <section id="p-hareket" role="tabpanel" aria-label="Hareket" hidden>
+    <button class="go" data-apply hidden>Modele uygula</button>
+    <div class="wrap" id="clips" role="group" aria-label="Animasyon"></div>
+    <p id="clipnote"></p>
+  </section>
+
+  <section id="p-isik" role="tabpanel" aria-label="Işık" hidden>
+    <div class="seg" id="lights" role="group" aria-label="Işık düzeni"></div>
+    <div class="seg rolls" id="rolls" role="group" aria-label="Fon kâğıdı"></div>
+    <div class="seg"><button id="wire" aria-pressed="false">Tel kafes</button><button id="shot">Sohbete fotoğraf at</button></div>
+  </section>
+
+  <section id="p-gonder" role="tabpanel" aria-label="Gönder" hidden>
+    <div class="seg" data-set="format" role="group" aria-label="Dosya biçimi"></div>
+    <div class="seg" data-set="size" role="group" aria-label="Boyut"></div>
+    <button class="go" id="gonder">Modeli sohbete gönder</button>
+    <p id="notes"></p>
+  </section>
+
+  <nav role="tablist" aria-label="Stüdyo bölümleri"></nav>
+</main>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id), all = q => [...document.querySelectorAll(q)];
+const app = window.Telegram && Telegram.WebApp, stage = $('stage');
+try { app.ready(); app.expand(); app.disableVerticalSwipes(); app.setHeaderColor('#191a1d'); app.setBackgroundColor('#191a1d'); } catch (e) { /* eski sürüm */ }
+const press = (b, v) => b.setAttribute('aria-pressed', !!v), pressed = b => b.getAttribute('aria-pressed') === 'true';
+const say = t => { $('msg').hidden = !t; $('msg').textContent = t || ''; };
+const button = (text, click) => { const b = document.createElement('button'); b.textContent = text; b.onclick = click; return b; };
+
+/* ------------------------------------------------------------------ sahne */
+const ROLLS = { Duman: ['#8d9097', '#5d6067'], Krem: ['#f1ede4', '#d5d0c5'], Mürekkep: ['#2b2e35', '#14151a'], 'Yeşil perde': ['#12b24a', '#12b24a'] };
+// ana ışık [renk, güç, yön], arka ışık [renk, güç, yön], çevre [renk, güç], yansıma gücü
+const LIGHTS = {
+  Stüdyo: { key: [0xffffff, 1.15, [2.2, 4.2, 3.4]], rim: [0xdfe6ff, 0.6, [-3, 2.5, -3]], fill: [0xffffff, 0.5], env: 0.75 },
+  Güneş: { key: [0xffe2b8, 1.6, [3.6, 3.4, 2.2]], rim: [0xbcd4ff, 0.4, [-3, 3, -2]], fill: [0xcfe0ff, 0.55], env: 0.35 },
+  Dramatik: { key: [0xfff1e0, 1.7, [3.4, 2.8, 0.6]], rim: [0xffffff, 1.1, [-2.6, 2.6, -3]], fill: [0xffffff, 0.12], env: 0.16 },
+  Gece: { key: [0x8fb2ff, 0.95, [-2.6, 3.8, 2.6]], rim: [0xff9a5c, 1.3, [3, 1.6, -2.6]], fill: [0x7f95d6, 0.28], env: 0.2 },
+};
+
+function Stage() {
+  const R = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  R.setPixelRatio(Math.min(devicePixelRatio || 1, 2)); R.outputEncoding = THREE.sRGBEncoding;
+  R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFSoftShadowMap; stage.prepend(R.domElement);
+  const S = new THREE.Scene(), cam = new THREE.PerspectiveCamera(32, 1, 0.01, 200), C = new THREE.OrbitControls(cam, R.domElement);
+  C.enableDamping = true; C.enablePan = false; C.autoRotateSpeed = 1.8;
+  const key = new THREE.DirectionalLight(), rim = new THREE.DirectionalLight(), fill = new THREE.HemisphereLight(0xffffff, 0x565a66, 1);
+  key.castShadow = true; key.shadow.mapSize.set(1024, 1024); key.shadow.normalBias = 0.02; key.shadow.bias = -0.0005; key.shadow.radius = 4;
+  Object.assign(key.shadow.camera, { left: -2.5, right: 2.5, top: 3, bottom: -2, far: 14 });
+  S.add(key, rim, fill);
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(8, 48), new THREE.ShadowMaterial({ opacity: 0.35 }));
+  floor.rotation.x = -Math.PI / 2; floor.position.y = -0.002; floor.receiveShadow = true; S.add(floor);
+
+  // Yansımalar: karanlık bir oda, iki yan ve bir üst yumuşak ışık kutusu.
+  let room = null;
+  try {
+    const P = new THREE.PMREMGenerator(R), box = new THREE.BoxGeometry(1, 1, 1), N = new THREE.Scene();
+    const add = (size, pos, level, side) => { const m = new THREE.Mesh(box, new THREE.MeshBasicMaterial({ color: new THREE.Color().setScalar(level), side })); m.scale.set(...size); m.position.set(...pos); N.add(m); };
+    add([12, 8, 12], [0, 2, 0], 0.32, THREE.BackSide);
+    add([0.2, 3.4, 4], [5.4, 2.4, 1.5], 6, THREE.FrontSide); add([0.2, 3.4, 3], [-5.4, 2.4, 0], 3, THREE.FrontSide); add([4, 0.2, 4], [0, 5.6, 1], 4.5, THREE.FrontSide);
+    room = P.fromScene(N, 0.04).texture; P.dispose();
+  } catch (e) { /* yansımasız da çalışır */ }
+
+  let root = null, g = null, mats = new Set(), M = null, now = null, skin = null, back = false, sticks = [], hand = null, look = false, h = 2, wide = 1, jump = 1.12, env = 0.75;
+  const clear = () => {
+    if (!root) return; S.remove(root); if (M) M.stopAllAction();
+    root.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.skeleton) o.skeleton.dispose();
+      [].concat(o.material || []).forEach(m => { for (const v of Object.values(m)) if (v && v.isTexture && v !== room) v.dispose(); m.dispose(); }); });
+    root = M = now = skin = hand = null; sticks = []; mats = new Set(); look = false;
+  };
+  const home = side => {
+    look = false;
+    const a = stage.clientWidth / Math.max(stage.clientHeight, 1), d = back ? -1 : 1;
+    const need = Math.max(h * jump, wide * 1.05 / a) / (2 * Math.tan(cam.fov * Math.PI / 360)) + wide * 0.25;
+    C.minDistance = need * 0.25; C.maxDistance = need * 2; C.target.set(0, h * (jump > 1.2 ? 0.56 : 0.5), 0);
+    cam.position.set(need * side * d, h * 0.66, need * Math.sqrt(1 - side * side) * d); C.update();
+  };
+  const load = model => {
+    const first = !root, keepCam = !first && [cam.position.clone(), C.target.clone()]; clear(); g = model; back = false;
+    const box = new THREE.Box3().setFromObject(g.scene), size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+    const k = 2 / Math.max(size.x, size.y, size.z, 1e-6); root = new THREE.Group(); root.scale.setScalar(k);
+    root.position.set(-mid.x * k, -box.min.y * k, -mid.z * k); root.add(g.scene); S.add(root);      // ham model ortalı gelmeyebilir
+    h = size.y * k; wide = Math.hypot(size.x, size.z) * k; jump = g.animations.length ? 1.28 : 1.12;
+    g.scene.traverse(o => { if (!o.isMesh) return; if (o.isSkinnedMesh && !skin) skin = o;
+      o.castShadow = o.receiveShadow = true; o.frustumCulled = false; [].concat(o.material).forEach(m => mats.add(m)); });
+    mats.forEach(m => { m.metalness = Math.min(m.metalness || 0, 0.35); m.roughness = Math.max(m.roughness || 0, 0.45); m.envMap = room; m.envMapIntensity = env; });
+    const bones = skin ? skin.skeleton.bones : [], up = new THREE.Vector3(0, 1, 0);
+    S.updateMatrixWorld(true);
+    const at = n => { const b = bones.find(x => x.name === n); return b && b.getWorldPosition(new THREE.Vector3()); };
+    const foot = at('LeftFoot'), toe = at('LeftToeBase'); if (foot && toe) back = toe.z < foot.z;
+    if (bones.length > 2) for (const b of bones) {
+      const finger = /Hand(Thumb|Index|Middle|Ring|Pinky)/.test(b.name), kids = b.children.filter(c => c.isBone).map(c => c.position);
+      const ends = kids.length ? kids : finger ? [b.position.clone().multiplyScalar(0.8)] : [];
+      const paint = new THREE.MeshBasicMaterial({ color: finger ? 0xffd84a : 0xffffff, depthTest: false, transparent: true });
+      const w = (finger ? 0.0035 : 0.011) / k, dot = new THREE.Mesh(new THREE.SphereGeometry(w * 1.7, 10, 8), paint);
+      dot.renderOrder = 9; b.add(dot); sticks.push(dot);
+      for (const e of ends) { const n = e.length(); if (n * k < 1e-4) continue;
+        const bar = new THREE.Mesh(new THREE.CylinderGeometry(w * 0.35, w, n, 8), paint);
+        bar.quaternion.setFromUnitVectors(up, e.clone().normalize()); bar.position.copy(e).multiplyScalar(0.5); bar.renderOrder = 9; b.add(bar); sticks.push(bar); }
+    }
+    hand = bones.find(b => b.name === 'LeftHandMiddle1') || null; sticks.forEach(o => o.visible = false);
+    M = new THREE.AnimationMixer(g.scene);
+    home(0.36); if (keepCam) { cam.position.copy(keepCam[0]); C.target.copy(keepCam[1]); C.update(); }
+  };
+  const play = n => {
+    if (!M) return;
+    const clip = g.animations.find(c => c.name === n), next = clip && M.clipAction(clip);
+    if (next && n === 'Düşme') { next.setLoop(THREE.LoopOnce); next.clampWhenFinished = true; if (next === now) next.reset().play(); }
+    if (next === now && next) return;
+    if (next) { next.reset().play(); if (now) next.crossFadeFrom(now, 0.3, false); } else { M.stopAllAction(); if (skin) skin.skeleton.pose(); }
+    now = next || null;
+  };
+  const light = n => {
+    const L = LIGHTS[n]; for (const [l, q] of [[key, L.key], [rim, L.rim]]) { l.color.set(q[0]); l.intensity = q[1]; l.position.set(...q[2]); }
+    fill.color.set(L.fill[0]); fill.intensity = L.fill[1]; env = L.env; mats.forEach(m => m.envMapIntensity = env);
+  };
+  const fit = () => { const w = stage.clientWidth, t = stage.clientHeight; if (!w || !t) return; R.setSize(w, t, false); cam.aspect = w / t; cam.updateProjectionMatrix(); };
+  const spot = new THREE.Vector3(), step = new THREE.Vector3(), clock = new THREE.Clock();
+  new ResizeObserver(fit).observe(stage); fit();
+  R.setAnimationLoop(() => {
+    const dt = Math.min(clock.getDelta(), 0.1); if (M) M.update(dt);
+    if (look && hand) { hand.getWorldPosition(spot); step.copy(spot).sub(C.target).multiplyScalar(0.25); C.target.add(step); cam.position.add(step); }
+    C.update(); R.render(S, cam);
+  });
+  return {
+    load, play, light, home, canvas: R.domElement,
+    has: n => !!g && g.animations.some(c => c.name === n), get hand() { return !!hand; }, get bones() { return sticks.length > 0; },
+    spin: v => { C.autoRotate = v; }, wire: v => mats.forEach(m => m.wireframe = v),
+    skeleton: v => { sticks.forEach(o => o.visible = v); mats.forEach(m => { m.transparent = v; m.opacity = v ? 0.5 : 1; m.needsUpdate = true; }); },
+    lookHand: v => { if (!v || !hand) return home(0.36); look = true; hand.getWorldPosition(spot); C.minDistance = 0.3; C.target.copy(spot);
+      const d = back ? -1 : 1; cam.position.set(spot.x + 0.25 * d, spot.y + 0.2, spot.z + 0.8 * d); C.update(); },
+    // Fon sayfanın rengidir, tuvalde yoktur: görüntüyü alırken ikisini birleştir.
+    shot: roll => new Promise(done => {
+      R.render(S, cam); const c = document.createElement('canvas'), x = c.getContext('2d'); c.width = R.domElement.width; c.height = R.domElement.height;
+      const p = x.createLinearGradient(0, 0, 0, c.height); p.addColorStop(0, ROLLS[roll][0]); p.addColorStop(1, ROLLS[roll][1]);
+      x.fillStyle = p; x.fillRect(0, 0, c.width, c.height); x.drawImage(R.domElement, 0, 0); c.toBlob(done, 'image/png'); }),
+  };
+}
+
+/* ------------------------------------------------------------------ sunucu */
+const api = async (path, body) => {
+  const headers = { 'X-Telegram-Init-Data': (app && app.initData) || '' };
+  const plain = body && !(body instanceof FormData) && !(body instanceof Blob); if (plain) headers['Content-Type'] = 'application/json';
+  let r; try { r = await fetch('/studyo/api/' + path, { method: body === undefined ? 'GET' : 'POST', headers, body: plain ? JSON.stringify(body) : body }); }
+  catch (e) { throw new Error('Bağlantı kurulamadı. İnterneti kontrol edip yeniden dene.'); }
+  if (r.ok && path.startsWith('model.glb')) return r.arrayBuffer();
+  let j = {}; try { j = await r.json(); } catch (e) { /* sunucu uyanırken HTML dönebilir */ }
+  if (!r.ok) throw Object.assign(new Error(j.error || (r.status === 413 ? 'Fotoğraf çok büyük.' : 'Sunucu yanıt vermedi. Biraz sonra yeniden dene.')), { status: r.status });
+  return j;
+};
+
+let T = null, info = null, st = null, shown = '', loading = false, timer = 0, since = 0, sending = false;
+const photos = { uret: null, duzelt: null }, look = { light: 'Stüdyo', roll: 'Duman' };
+try { const o = JSON.parse(localStorage.getItem('nova-studyo') || '{}'); if (LIGHTS[o.light]) look.light = o.light; if (ROLLS[o.roll]) look.roll = o.roll; } catch (e) { /* kayıt yoksa varsayılan */ }
+const fail = t => { $('fail').hidden = !t; $('fail').textContent = t || ''; $('fail').dataset.t = t || ''; };
+const note = t => { fail(t); if (t) setTimeout(() => { if ($('fail').dataset.t === t) fail(''); }, 5000); };
+$('fail').onclick = () => fail('');
+const work = () => !!st && st.busy || sending;
+
+async function loadModel() {
+  if (loading || !st.model.v || st.model.v === shown) return;
+  loading = true; const v = st.model.v; if (!shown) say('Model yükleniyor');
+  try {
+    const buf = await api('model.glb?v=' + encodeURIComponent(v));
+    const g = await new Promise((ok, no) => new THREE.GLTFLoader().parse(buf, '', ok, () => no(new Error('Model dosyası açılamadı.'))));
+    if (!T) { T = Stage(); T.light(look.light); T.canvas.addEventListener('pointerdown', () => spin(false)); }
+    const firstTime = !shown; T.load(g); shown = v; say(''); $('view').hidden = false;
+    for (const id of ['bones', 'hand', 'wire']) press($(id), false);
+    if (firstTime) spin(!matchMedia('(prefers-reduced-motion:reduce)').matches);
+    T.play(st.settings.clip); draw();
+  } catch (e) { if (!shown) say(''); fail(/WebGL/i.test(e.message) ? 'Bu cihaz 3B gösterimi açamadı.' : e.message); }
+  loading = false; if (st.model.v && st.model.v !== shown && !$('fail').dataset.t) loadModel();
+}
+const spin = v => { press($('spin'), v); if (T) T.spin(v); };
+
+function take(s) {                                              // sunucudan gelen her durum buradan geçer
+  const was = st && st.busy; st = s;
+  if (s.busy && !was) since = Date.now();
+  if (was && !s.busy) { if (s.error) fail(s.error); else note(s.done); }
+  clearTimeout(timer); if (s.busy) timer = setTimeout(refresh, 2500);
+  if (!s.model.v && !shown) say('Henüz model yok. Aşağıdan bir fotoğraf seçip ilk modelini üret.');
+  draw(); loadModel();
+}
+const refresh = () => api('durum').then(take, e => { if (st && st.busy) timer = setTimeout(refresh, 5000); else fail(e.message); });
+const act = async (path, body) => { if (work()) return; fail(''); sending = true; draw();
+  try { const s = await api(path, body); sending = false; if (s.settings) take(s); else note(s.done); return true; }
+  catch (e) { sending = false; fail(e.message); if (e.status === 409) refresh(); draw(); } };
+const choose = async (key, value) => { try { const s = await api('ayar', { key, value }); take(s); if (s.note) note(s.note); } catch (e) { fail(e.message); } };
+
+/* ------------------------------------------------------------------ çizim */
+const stale = () => !!st.model.v && (st.settings.rig !== (st.model.made ? st.model.made.rig : 'Kemiksiz')
+  || st.settings.rig !== 'Kemiksiz' && st.settings.clip !== 'Durağan' && !!T && shown === st.model.v && !T.has(st.settings.clip));
+function draw() {
+  if (!st || !info) return;
+  const s = st.settings, busy = work(), clock = Math.round((Date.now() - since) / 1000);
+  $('busy').hidden = !st.busy; if (st.busy) $('busy').textContent = `${st.step || 'Çalışıyor'} · ${Math.floor(clock / 60)}:${String(clock % 60).padStart(2, '0')}`;
+  all('[data-set]').forEach(box => [...box.children].forEach(b => press(b, s[box.dataset.set] === b.textContent)));
+  $('about').textContent = info.about[s.mode] || '';
+  for (const id of ['uret', 'duzelt']) $(id).disabled = busy || !photos[id] || (id === 'duzelt' && !st.model.v);
+  $('gonder').disabled = busy || !st.model.v; $('shot').disabled = sending || !shown;
+  all('[data-apply]').forEach(b => { b.hidden = !stale(); b.disabled = busy; });
+  $('bonetools').hidden = !T || !T.bones; $('hand').hidden = !T || !T.hand;
+  const fits = info.clips[s.rig] ? [...info.clips[s.rig], 'Durağan'] : [...info.clips['İnsan'], 'Durağan'], box = $('clips');
+  if (box.dataset.for !== fits.join()) { box.dataset.for = fits.join(); box.replaceChildren(...fits.map(n => button(n, () => { if (T) T.play(n); choose('clip', n); }))); }
+  [...box.children].forEach(b => press(b, b.textContent === s.clip));
+  $('rignote').textContent = !st.model.v ? 'Önce bir model üret.' : s.rig === 'Kemiksiz' ? 'Hareket için iskelet seç. İnsan ayakta duran karakterler, Nesne geri kalan her şey içindir.'
+    : stale() ? 'İskelet henüz modelde değil. Uygulayınca hareketleri hemen deneyebilirsin.' : (st.model.notes.find(n => n.startsWith('İskelet')) || '');
+  $('clipnote').textContent = stale() && s.rig !== 'Kemiksiz' ? 'Hareketler, modele uygulanınca oynar.' : s.rig === 'Kemiksiz' ? 'Bir hareket seçince insan iskeleti de seçilir.' : 'Seçtiğin hareket dosyada ilk sırada olur, diğerleri de içindedir.';
+  $('notes').textContent = st.model.made ? st.model.notes.filter(n => !n.startsWith('Animasyonlar')).join(' · ') : '';
+}
+setInterval(() => { if (st && st.busy) draw(); }, 1000);
+
+const roll = n => { look.roll = n; stage.style.background = `linear-gradient(${ROLLS[n].join()})`; $('msg').dataset.on = n === 'Krem' ? 'light' : 'dark'; };
+const save = () => { [...$('lights').children].forEach(b => press(b, b.textContent === look.light)); [...$('rolls').children].forEach(b => press(b, b.textContent === look.roll));
+  try { localStorage.setItem('nova-studyo', JSON.stringify(look)); } catch (e) { /* saklanamazsa sorun değil */ } };
+$('lights').append(...Object.keys(LIGHTS).map(n => button(n, () => { look.light = n; if (T) T.light(n); save(); })));
+$('rolls').append(...Object.entries(ROLLS).map(([n, c]) => { const b = button(n, () => { roll(n); save(); }), i = document.createElement('i'); i.style.background = c[0]; b.prepend(i); return b; }));
+roll(look.roll); save();
+
+const TABS = { uret: 'Üret', doku: 'Doku', kemik: 'Kemik', hareket: 'Hareket', isik: 'Işık', gonder: 'Gönder' };
+const open = id => { for (const k in TABS) { $('p-' + k).hidden = k !== id; $('t-' + k).setAttribute('aria-selected', k === id); } };
+document.querySelector('nav').append(...Object.entries(TABS).map(([k, n]) => { const b = button(n, () => open(k)); b.id = 't-' + k; b.setAttribute('role', 'tab'); b.setAttribute('aria-controls', 'p-' + k); return b; }));
+open('uret');
+
+/* ------------------------------------------------------------------ olaylar */
+// Çok büyük fotoğrafı göndermeden küçült; sunucu zaten 1536 piksele indirir.
+const lighten = async f => {
+  if (f.size < 6e6) return f;
+  try { const b = await createImageBitmap(f, { imageOrientation: 'from-image' }), k = Math.min(1, 2048 / Math.max(b.width, b.height)), c = document.createElement('canvas');
+    c.width = Math.round(b.width * k); c.height = Math.round(b.height * k); c.getContext('2d').drawImage(b, 0, 0, c.width, c.height);
+    return await new Promise(ok => c.toBlob(x => ok(x || f), f.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.95)); } catch (e) { return f; }
+};
+for (const id of ['uret', 'duzelt']) {
+  const box = $('pick-' + id), input = box.querySelector('input');
+  input.onchange = () => { const f = input.files[0]; if (!f) return; photos[id] = f; box.querySelector('span').textContent = f.name;
+    const img = document.createElement('img'); img.alt = ''; img.src = URL.createObjectURL(f); img.onload = () => URL.revokeObjectURL(img.src); box.firstElementChild.replaceWith(img); draw(); };
+  $(id).onclick = async () => { const form = new FormData(), f = await lighten(photos[id]); form.append('foto', f, 'foto'); act('is/' + id, form); };
+}
+all('[data-apply]').forEach(b => b.onclick = () => act('is/uygula', {}));
+$('gonder').onclick = () => act('is/gonder', {});
+$('spin').onclick = () => spin(!pressed($('spin')));
+$('front').onclick = () => { press($('hand'), false); spin(false); if (T) T.home(0); };
+const toggle = (id, f) => $(id).onclick = () => { const v = !pressed($(id)); press($(id), v); if (T) f(v); };
+toggle('wire', v => T.wire(v)); toggle('bones', v => T.skeleton(v)); toggle('hand', v => { spin(false); T.lookHand(v); });
+$('shot').onclick = async () => { if (T && shown) { const b = await T.shot(look.roll); if (b) act('kare', b); else fail('Görüntü alınamadı.'); } };
+document.addEventListener('visibilitychange', () => { if (!document.hidden && st) refresh(); });
+
+if (!window.THREE || !THREE.GLTFLoader || !THREE.OrbitControls) say('3B kitaplığı yüklenemedi. İnterneti kontrol edip yeniden aç.');
+else if (!app || !app.initData) say('Stüdyoyu Telegram\'daki botun içinden aç: yazı kutusunun yanındaki Stüdyo düğmesine bas.');
+else {
+  const slow = setTimeout(() => say('Sunucu uyanıyor, bir dakika kadar sürebilir'), 5000);
+  const begin = n => api('durum?tam=1').then(s => { clearTimeout(slow); info = s;
+    all('[data-set]').forEach(box => box.append(...s.options[box.dataset.set].map(v => button(v, () => choose(box.dataset.set, v)))));
+    say(s.model.v ? 'Model yükleniyor' : ''); take(s); if (s.model.v) open('hareket'); },
+  e => { if (e.status === 401 || n > 8) { clearTimeout(slow); say(e.message); } else setTimeout(() => begin(n + 1), 4000); });
+  begin(0);
+}
+}
+</script>
+</body>
+</html>

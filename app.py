@@ -15,13 +15,14 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 import requests
-from flask import Flask, abort, request, send_file
+from flask import Flask, abort, jsonify, request, send_file
 
 from engines import ALIASES, ENGINES, MODEL_EXT, WAIT, generate
 from enhance import improve
-from model_tools import HUMAN_CLIPS, OBJECT_CLIPS, ModelError, convert, write_glb
+from model_tools import HUMAN_CLIPS, OBJECT_CLIPS, ModelError, convert, load, write_glb
 from preview import render
 
 try:
@@ -37,6 +38,7 @@ SHOW = Path(tempfile.gettempdir()) / 'nova_goster'      # "3B aç" sayfasının 
 site = {'url': (os.getenv('PUBLIC_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').rstrip('/')}
 UPLOAD_LIMIT = 50 * 1024 * 1024          # Telegram botlarının gönderme sınırı
 DOWNLOAD_LIMIT = 20 * 1024 * 1024        # Telegram botlarının indirme sınırı
+app.config['MAX_CONTENT_LENGTH'] = 25 * 1024 * 1024
 
 
 # ------------------------------------------------------------------ ayarlar
@@ -53,7 +55,7 @@ ROWS = [('mode', MODES[:3]), ('mode', MODES[3:]),
         ('clip', ('Dans', 'Dönme')),
         ('clip', ('Kılıç', 'Savunma', 'Darbe', 'Düşme'))]
 LABEL = {'mode': 'Tür', 'quality': 'Kalite', 'format': 'Biçim', 'size': 'Boyut', 'rig': 'Kemik', 'clip': 'Animasyon'}
-AGAIN, REPAIR, STATUS = 'Son modeli işle', 'Dokuyu düzelt', 'Durum'
+AGAIN, REPAIR, STUDIO, STATUS = 'Son modeli işle', 'Dokuyu düzelt', 'Stüdyo', 'Durum'
 waiting = {'until': 0.0}                 # "Dokuyu düzelt" sonrası beklenen fotoğraf
 
 
@@ -61,7 +63,7 @@ def keyboard():
     def mark(key, text):
         return ('✅ ' if settings[key] == text else '') + text
     rows = [[mark(k, t) for t in names] for k, names in ROWS]
-    return {'keyboard': rows + [[AGAIN, REPAIR], [STATUS]], 'resize_keyboard': True}
+    return {'keyboard': rows + [[AGAIN, REPAIR], [STUDIO, STATUS]], 'resize_keyboard': True}
 
 
 class TelegramError(RuntimeError):
@@ -248,16 +250,25 @@ def save_record(model=None):
         app.logger.error('Kayıt yazılamadı %s: %s', type(e).__name__, redact(str(e)))
 
 
+model_lock = threading.RLock()
+job = {'step': '', 'error': '', 'done': ''}              # süren işin adımı ve son sonucu, stüdyo gösterir
+raw = {'v': 0}                                           # ham modelin sürümü
+made = {'v': 0}                                          # stüdyodaki işlenmiş model: raw, opts, notes
+STAGE = Path(tempfile.gettempdir()) / 'nova_studyo'
+
+
 def remember(path):
     """Ham modeli sakla: biçim/kemik/animasyon değişince GPU harcamadan yeniden işlenir."""
-    LAST.mkdir(parents=True, exist_ok=True)
-    target = LAST / ('ham' + Path(path).suffix.lower())
-    tmp = LAST / 'yeni.tmp'
-    shutil.copyfile(path, tmp)
-    for old in LAST.glob('ham.*'):
-        old.unlink()
-    tmp.replace(target)
-    return target
+    with model_lock:
+        LAST.mkdir(parents=True, exist_ok=True)
+        target = LAST / ('ham' + Path(path).suffix.lower())
+        tmp = LAST / 'yeni.tmp'
+        shutil.copyfile(path, tmp)
+        for old in LAST.glob('ham.*'):
+            old.unlink()
+        tmp.replace(target)
+        raw['v'] = time.time_ns()
+        return target
 
 
 def last_model():
@@ -266,15 +277,32 @@ def last_model():
 
 def recalled_model(folder):
     """Son ham model: sunucuda yoksa sabitlenmiş kayıttan indirilir."""
-    path = last_model()
-    if path is None and record['file']:
-        data, name = download(record['file']), record['name']
-        if name.endswith('.gz'):
-            data, name = gzip.decompress(data), name[:-3]
-        path = folder / ('kayit' + Path(name).suffix)
-        path.write_bytes(data)
-        path = remember(path)
-    return path
+    with model_lock:
+        path = last_model()
+        if path is None and record['file']:
+            data, name = download(record['file']), record['name']
+            if name.endswith('.gz'):
+                data, name = gzip.decompress(data), name[:-3]
+            path = Path(folder) / ('kayit' + Path(name).suffix)
+            path.write_bytes(data)
+            path = remember(path)
+            raw['v'] = 0                                # kayıttan dönen aynı modeldir, yeni sürüm değil
+        return path
+
+
+def keep_made(path, opts, notes):
+    """İşlenmiş GLB'yi stüdyoda göstermek için saklar."""
+    STAGE.mkdir(parents=True, exist_ok=True)
+    tmp = STAGE / 'yeni.tmp'
+    shutil.copyfile(path, tmp)
+    tmp.replace(STAGE / 'cikti.glb')
+    made.update(v=time.time_ns(), raw=raw['v'], opts={k: opts[k] for k in ('size', 'rig', 'clip')}, notes=list(notes))
+
+
+def current_made():
+    """Stüdyodaki işlenmiş model hâlâ son modele aitse yolu, değilse None."""
+    path = STAGE / 'cikti.glb'
+    return path if made['v'] and made.get('raw') == raw['v'] and path.is_file() else None
 
 
 # ---------------------------------------------------------------- önizleme
@@ -360,65 +388,111 @@ def polish(source, image, folder):
     return (target if changed else source), changed, notes
 
 
-def process(chat, kind, file_id, suffix, opts):
+def process(chat, kind, file_id, suffix, opts, photo=None, studio=False):
     """kind: 'image' (GPU ile üret), 'model' (gönderilen dosyayı işle), 'last' (son modeli yeniden işle),
-    'repair' (son modelin dokusunu gönderilen fotoğrafla düzelt)."""
+    'repair' (son modelin dokusunu gönderilen fotoğrafla düzelt), 'send' (stüdyodaki modeli sohbete gönder).
+    Stüdyodan gelen işler adımlarını sohbete yazmaz; sohbete yalnızca üretilen ve gönderilmesi istenen model gider."""
+    deliver = not studio or kind in ('image', 'send')
+
+    def step(text, tell=None):
+        job['step'] = text
+        if tell and not studio:
+            send(chat, tell)
     try:
+        job.update(error='', done='')
         with tempfile.TemporaryDirectory() as tmp:
             tmp, extra = Path(tmp), []
             if kind == 'image':
-                send(chat, f"Fotoğraf alındı. {opts['mode']} ile model hazırlanıyor, birkaç dakika sürebilir.")
-                image = prepare_image(download(file_id), tmp / 'foto.png')
+                step('Model üretiliyor, birkaç dakika sürebilir',
+                     f"Fotoğraf alındı. {opts['mode']} ile model hazırlanıyor, birkaç dakika sürebilir.")
+                image = prepare_image(photo or download(file_id), tmp / 'foto.png')
                 source = remember(generate(image, opts['mode'], opts['quality'], tmp))
+                step('Model kaydediliyor')
                 save_record(source)                     # GPU harcandı: işleme yarıda kalsa da model kaybolmasın
                 if ENGINES[opts['mode']][2]:
+                    step('Doku fotoğrafla netleştiriliyor')
                     better, changed, extra = polish(source, image, tmp)
                     if changed:
                         source = remember(better)
                         save_record(source)
             elif kind == 'model':
-                send(chat, 'Model dosyası alındı, işleniyor. GPU kullanılmıyor.')
+                step('Model işleniyor', 'Model dosyası alındı, işleniyor. GPU kullanılmıyor.')
                 source = tmp / ('gelen' + suffix)
                 source.write_bytes(download(file_id))
             else:
-                send(chat, 'Fotoğraf alındı, son modelin dokusu düzeltiliyor. GPU kullanılmıyor.' if kind == 'repair' else
+                step('Son model açılıyor', 'Fotoğraf alındı, son modelin dokusu düzeltiliyor. GPU kullanılmıyor.' if kind == 'repair' else
                      'Son model yeni ayarlarla işleniyor. GPU kullanılmıyor.')
                 source = recalled_model(tmp)
                 if source is None:
                     raise ModelError('Kayıtlı model yok. Önce fotoğraf veya .glb dosyası gönder.')
                 if kind == 'repair':
-                    better, changed, extra = polish(source, prepare_image(download(file_id), tmp / 'foto.png'), tmp)
+                    step('Doku fotoğrafla netleştiriliyor')
+                    better, changed, extra = polish(source, prepare_image(photo or download(file_id), tmp / 'foto.png'), tmp)
                     if not changed:
                         raise ModelError(' '.join(extra or ['Bu modelde doku yok, düzeltilecek bir şey bulunamadı.']).removeprefix('Not: ').capitalize()
-                                         + ' Modeli üretirken kullandığın fotoğrafı düz arka planla, dosya olarak gönder.')
+                                         + (' Modeli üretirken kullandığın fotoğrafı düz arka planla seç.' if studio else
+                                            ' Modeli üretirken kullandığın fotoğrafı düz arka planla, dosya olarak gönder.'))
                     source = remember(better)
                     save_record(source)
-            out_dir = tmp / 'cikti'
-            out_dir.mkdir()
-            scene = {}
-            out, notes = convert(source, out_dir, opts['format'], opts['size'], opts['rig'], opts['clip'], scene)
-            notes += extra
-            if kind == 'model':
-                save_record(remember(source))           # ancak açılabildiyse: bozuk dosya son modeli silmesin
-            if kind == 'image' and ENGINES[opts['mode']][2] and 'Doku: yok' in notes:
-                notes.append('Not: Servis bu kez doku döndürmedi.')
-            if out.stat().st_size > UPLOAD_LIMIT:
-                raise ModelError("Dosya Telegram'ın 50 MB sınırını aşıyor. Boyut olarak Oyun veya Mobil seçip "
-                                 f'"{AGAIN}" düğmesine bas.')
-            caption = 'NOVA 3D AI\n' + '\n'.join(notes)
-            with open(out, 'rb') as f:
-                sent = telegram('sendDocument', data={'chat_id': chat, 'caption': caption[:1000]},
-                                files={'document': (out.name, f)})
-            send_preview(chat, scene, out, sent or {}, tmp)
+            ready = current_made()
+            if kind == 'send' and ready and opts['format'] == 'GLB' and made['opts'] == {k: opts[k] for k in made['opts']}:
+                out, notes = tmp / 'nova.glb', made['notes']
+                shutil.copyfile(ready, out)
+            else:
+                step('Kemik ve animasyon ekleniyor' if opts['rig'] != 'Kemiksiz' else 'Model işleniyor')
+                out_dir, scene = tmp / 'cikti', {}
+                out_dir.mkdir()
+                fmt = opts['format'] if deliver else 'GLB'
+                if not deliver and opts['clip'] == 'Durağan' and opts['rig'] != 'Kemiksiz':
+                    # Stüdyoda hareketler sonradan denenir: hepsi dosyada hazır bulunsun.
+                    opts['clip'] = (HUMAN_CLIPS if opts['rig'] == 'İnsan' else OBJECT_CLIPS)[0]
+                out, notes = convert(source, out_dir, fmt, opts['size'], opts['rig'], opts['clip'], scene)
+                notes += extra
+                if kind == 'model':
+                    save_record(remember(source))       # ancak açılabildiyse: bozuk dosya son modeli silmesin
+                if kind == 'image' and ENGINES[opts['mode']][2] and 'Doku: yok' in notes:
+                    notes.append('Not: Servis bu kez doku döndürmedi.')
+                if out.suffix == '.glb':
+                    keep_made(out, opts, notes)
+            if deliver:
+                if out.stat().st_size > UPLOAD_LIMIT:
+                    raise ModelError("Dosya Telegram'ın 50 MB sınırını aşıyor. Boyut olarak Oyun veya Mobil seçip "
+                                     f'"{AGAIN}" düğmesine bas.')
+                step('Sohbete gönderiliyor')
+                caption = 'NOVA 3D AI\n' + '\n'.join(notes)
+                with open(out, 'rb') as f:
+                    sent = telegram('sendDocument', data={'chat_id': chat, 'caption': caption[:1000]},
+                                    files={'document': (out.name, f)})
+                if kind != 'send':
+                    step('Önizleme hazırlanıyor')
+                    send_preview(chat, scene, out, sent or {}, tmp)
+            job['done'] = {'send': 'Model sohbete gönderildi.', 'image': 'Model hazır, sohbete de gönderildi.',
+                           'repair': ' '.join(extra)}.get(kind, 'Model hazır.')
     except Exception as e:
         app.logger.error('Model hatası %s: %s', type(e).__name__, redact(str(e)))
-        try:
-            send(chat, explain(e, opts['mode']))
-        except Exception as e2:
-            app.logger.error('Bildirim gönderilemedi: %s', redact(str(e2)))
+        job['error'] = explain(e, opts['mode'])
+        if not studio or kind == 'image':               # üretim uzun sürer: stüdyo kapanmışsa da haber ver
+            try:
+                send(chat, job['error'])
+            except Exception as e2:
+                app.logger.error('Bildirim gönderilemedi: %s', redact(str(e2)))
     finally:
+        job['step'] = ''
         lock.release()
         free_memory()
+
+
+def start(chat, *args, **kw):
+    """İşi arka planda başlatır; başka iş sürüyorsa False döner."""
+    if not lock.acquire(False):
+        return False
+    try:
+        job.update(step='Başlıyor', error='', done='')
+        threading.Thread(target=process, args=(chat, *args), kwargs=kw, daemon=True).start()
+    except Exception:
+        lock.release()
+        raise
+    return True
 
 
 # -------------------------------------------------------------------- menü
@@ -451,12 +525,30 @@ def choose(key, text):
     return f'Seçildi: {text}{about}' + (f"\nUyum için değişti: {', '.join(extra)}." if extra else '')
 
 
+BUSY = 'Önceki model hazırlanıyor, bitince tekrar gönder.'
+menu = {'url': None}
+
+
+def menu_button(chat):
+    """Yazı kutusunun yanına "Stüdyo" düğmesini koyar; sunucu her uyandığında bir kez."""
+    url = site['url']
+    if not url.startswith('https://') or menu['url'] == url:
+        return
+    menu['url'] = url
+    try:
+        telegram('setChatMenuButton', json={'chat_id': chat, 'menu_button': {'type': 'web_app', 'text': STUDIO, 'web_app': {'url': url + '/studyo'}}})
+    except Exception as e:
+        app.logger.error('Stüdyo düğmesi konamadı %s: %s', type(e).__name__, redact(str(e)))
+
+
 def status():
     lines = ['NOVA 3D AI V3', ''] + [f'{LABEL[k]}: {v}' for k, v in settings.items()]
     lines += ['', 'Üretim devam ediyor.' if lock.locked() else 'Fotoğraf gönder, 3B modele çevireyim.']
     if last_model() or record['file']:
         lines.append(f'"{AGAIN}": kayıtlı modeli GPU harcamadan yeni ayarlarla verir.')
         lines.append(f'"{REPAIR}": kayıtlı modelin bulanık dokusunu fotoğrafıyla netleştirir.')
+    if site['url'].startswith('https://'):
+        lines.append(f'"{STUDIO}": hepsini tek ekrandan yap.')
     lines.append('.glb, .obj veya .stl dosyası da gönderebilirsin.')
     if not os.getenv('HF_TOKEN'):
         lines.append('Uyarı: HF_TOKEN tanımlı değil, GPU kotası çok düşük olur.')
@@ -470,6 +562,7 @@ def handle(msg, chat):
         restore()
     except Exception as e:
         app.logger.error('Kayıt okunamadı %s: %s', type(e).__name__, redact(str(e)))
+    menu_button(chat)
     text = msg.get('text', '').replace('✅', '').strip()
     text = ALIASES.get(text, text)
     repair, waiting['until'] = time.time() < waiting['until'], 0.0
@@ -477,6 +570,12 @@ def handle(msg, chat):
         if text in names:
             send(chat, choose(key, text), True)
             return save_record()
+    if text == STUDIO:
+        if not site['url'].startswith('https://'):
+            return send(chat, 'Stüdyo için sunucunun https adresi gerekli. PUBLIC_URL değişkenini ekle.')
+        button = {'inline_keyboard': [[{'text': 'Stüdyoyu aç', 'web_app': {'url': site['url'] + '/studyo'}}]]}
+        return telegram('sendMessage', json={'chat_id': chat, 'text': 'Modeli tek ekranda üret, düzelt, hareketlendir ve sohbete gönder.',
+                                             'reply_markup': button})
     if text == REPAIR:
         if not (last_model() or record['file']):
             return send(chat, 'Kayıtlı model yok. Önce fotoğraf veya .glb dosyası gönder.')
@@ -486,26 +585,21 @@ def handle(msg, chat):
     doc = msg.get('document') or {}
     suffix = Path(doc.get('file_name') or '').suffix.lower()
     if msg.get('photo'):
-        job = ('image', msg['photo'][-1]['file_id'], '')
+        task = ('image', msg['photo'][-1]['file_id'], '')
     elif doc and (suffix in MODEL_EXT or (doc.get('mime_type') or '').startswith('image/')):
         if (doc.get('file_size') or 0) > DOWNLOAD_LIMIT:
             return send(chat, "Telegram botları 20 MB'tan büyük dosyayı indiremez.")
-        job = ('model' if suffix in MODEL_EXT else 'image', doc['file_id'], suffix)
+        task = ('model' if suffix in MODEL_EXT else 'image', doc['file_id'], suffix)
     elif doc:
         return send(chat, 'Bu dosya türü desteklenmiyor. Fotoğraf, .glb, .obj veya .stl gönder.')
     elif text == AGAIN:
-        job = ('last', None, '')
+        task = ('last', None, '')
     else:
         return send(chat, status(), True)
-    if repair and job[0] == 'image':
-        job = ('repair', *job[1:])
-    if not lock.acquire(False):
-        return send(chat, 'Önceki model hazırlanıyor, bitince tekrar gönder.')
-    try:
-        threading.Thread(target=process, args=(chat, *job, settings.copy()), daemon=True).start()
-    except Exception:
-        lock.release()
-        raise
+    if repair and task[0] == 'image':
+        task = ('repair', *task[1:])
+    if not start(chat, *task, settings.copy()):
+        return send(chat, BUSY)
 
 
 @app.get('/')
@@ -540,6 +634,122 @@ def viewer_model(sig, key):
             abort(404)
         path = keep_shown(key, data)
     return send_file(path, mimetype='model/gltf-binary', max_age=86400)
+
+
+# ------------------------------------------------------------------ stüdyo
+# Telegram içinde açılan tek sayfa. Sayfanın kendisi gizli bilgi taşımaz; her isteğini Telegram'ın imzaladığı
+# initData ile yapar. İmza doğruysa ve kullanıcı botun sahibiyse istek kabul edilir.
+
+def owner_signed(data, now=None):
+    fields = dict(parse_qsl(data, keep_blank_values=True))
+    given = fields.pop('hash', '')
+    token, owner = os.getenv('BOT_TOKEN', ''), os.getenv('OWNER_CHAT_ID', '')
+    if not token or not owner or not given:
+        return False
+    key = hmac.new(b'WebAppData', token.encode(), hashlib.sha256).digest()
+    text = '\n'.join(f'{k}={v}' for k, v in sorted(fields.items()))
+    if not hmac.compare_digest(hmac.new(key, text.encode(), hashlib.sha256).hexdigest().encode(), given.encode()):
+        return False
+    try:
+        age = (now or time.time()) - int(fields['auth_date'])
+        return -300 < age < 86400 and str(json.loads(fields['user'])['id']) == owner
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def studio_state(**more):
+    ready = current_made()
+    has = bool(last_model() or record['file'])
+    version = f"c{made['v']}" if ready else f"h{raw['v'] or hashlib.sha256(str(record['file']).encode()).hexdigest()[:12]}" if has else ''
+    return jsonify(settings=settings, busy=lock.locked(), step=job['step'], error=job['error'], done=job['done'],
+                   model={'v': version, 'made': made['opts'] if ready else None, 'notes': made['notes'] if ready else []}, **more)
+
+
+@app.before_request
+def studio_guard():
+    if request.path.startswith('/studyo/api/'):
+        if not owner_signed(request.headers.get('X-Telegram-Init-Data', '')):
+            return jsonify(error='Oturum doğrulanamadı. Stüdyoyu kapatıp bottan yeniden aç.'), 401
+        try:
+            restore()
+        except Exception as e:
+            app.logger.error('Kayıt okunamadı %s: %s', type(e).__name__, redact(str(e)))
+
+
+@app.get('/studyo')
+def studio_page():
+    return send_file(Path(__file__).with_name('studio.html'), mimetype='text/html', max_age=0)
+
+
+@app.get('/studyo/api/durum')
+def studio_status():
+    if request.args.get('tam') != '1':
+        return studio_state()
+    groups = {}
+    for key, names in ROWS:
+        groups.setdefault(key, []).extend(names)
+    return studio_state(options=groups, about={k: v[3] for k, v in ENGINES.items()}, textured=[k for k, v in ENGINES.items() if v[2]],
+                        clips={'İnsan': list(HUMAN_CLIPS), 'Nesne': list(OBJECT_CLIPS)})
+
+
+@app.post('/studyo/api/ayar')
+def studio_setting():
+    body = request.get_json(silent=True) or {}
+    key, value = body.get('key'), body.get('value')
+    if not any(key == k and value in names for k, names in ROWS):
+        return jsonify(error='Bilinmeyen ayar.'), 400
+    note = choose(key, value).split('\n')[-1]
+    threading.Thread(target=save_record, daemon=True).start()
+    return studio_state(note=note if note.startswith('Uyum') else '')
+
+
+@app.get('/studyo/api/model.glb')
+def studio_model():
+    path = current_made()
+    if path is None:
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = recalled_model(tmp)
+        except Exception as e:
+            app.logger.error('Stüdyo modeli alınamadı %s: %s', type(e).__name__, redact(str(e)))
+            return jsonify(error='Model Telegram\'dan alınamadı. Biraz sonra yeniden dene.'), 502
+        if path is None:
+            return jsonify(error='Henüz model yok.'), 404
+        if path.suffix != '.glb':
+            STAGE.mkdir(parents=True, exist_ok=True)
+            path = write_glb(load(path), STAGE / 'ham.glb')
+    return send_file(path, mimetype='model/gltf-binary', max_age=0)
+
+
+STUDIO_JOBS = {'uret': 'image', 'duzelt': 'repair', 'uygula': 'last', 'gonder': 'send'}
+
+
+@app.post('/studyo/api/is/<name>')
+def studio_job(name):
+    if name not in STUDIO_JOBS:
+        abort(404)
+    kind, photo = STUDIO_JOBS[name], None
+    if kind in ('image', 'repair'):
+        photo = request.files['foto'].read() if 'foto' in request.files else b''
+        if not photo:
+            return jsonify(error='Önce fotoğraf seç.'), 400
+    if not start(os.environ['OWNER_CHAT_ID'], kind, None, '', settings.copy(), photo=photo, studio=True):
+        return jsonify(error='Önceki iş sürüyor, bitince tekrar dene.'), 409
+    return studio_state()
+
+
+@app.post('/studyo/api/kare')
+def studio_shot():
+    """Sahnenin görüntüsünü sohbete gönderir."""
+    data = request.get_data(cache=False)
+    if data[:8] != b'\x89PNG\r\n\x1a\n':
+        return jsonify(error='Görüntü alınamadı.'), 400
+    try:
+        telegram('sendDocument', data={'chat_id': os.environ['OWNER_CHAT_ID']}, files={'document': ('nova-studyo.png', data, 'image/png')})
+    except Exception as e:
+        app.logger.error('Görüntü gönderilemedi %s: %s', type(e).__name__, redact(str(e)))
+        return jsonify(error='Görüntü sohbete gönderilemedi. Biraz sonra yeniden dene.'), 502
+    return jsonify(done='Görüntü sohbete gönderildi.')
 
 
 @app.post('/webhook')

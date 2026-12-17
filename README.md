@@ -4,8 +4,8 @@ Telegram'a gönderilen fotoğrafı Hunyuan3D-2.1 veya TRELLIS ile 3B modele çev
 
 ## Kurulum (V1 veya V2 üstüne)
 
-1. Bu ZIP'i aç. İçinde 8 dosya var: `app.py`, `engines.py`, `model_tools.py`, `enhance.py`, `preview.py`, `viewer.html`, `requirements.txt`, `README.md`.
-2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 8 dosyayı birden seç, **Commit changes** de. Bir dosya eksik kalırsa bot açılmaz.
+1. Bu ZIP'i aç. İçinde 9 dosya var: `app.py`, `engines.py`, `model_tools.py`, `enhance.py`, `preview.py`, `viewer.html`, `studio.html`, `requirements.txt`, `README.md`.
+2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 9 dosyayı birden seç, **Commit changes** de. Bir dosya eksik kalırsa bot açılmaz.
 3. Render otomatik dağıtım yapmıyorsa **Manual Deploy > Deploy latest commit** seç.
 4. Telegram'da `/start` yaz. Başlıkta "NOVA 3D AI V3" görünmeli.
 
@@ -50,6 +50,7 @@ Gizli anahtarları GitHub'a yükleme.
 - **Son modeli işle:** Son modeli yeni ayarlarla yeniden verir, GPU kotası harcamaz.
 - **Doku netleştirme:** Fotoğraftan üretilen dokulu modelde, fotoğraftaki yüz ve ayrıntılar modelin görünen yüzeyine kendiliğinden işlenir. Ayak altında kalan koyu gölge parçası silinir. GPU harcamaz. Fotoğraf modele güvenle oturtulamazsa doku olduğu gibi kalır ve mesajda yazar.
 - **Dokuyu düzelt:** Aynı işlemi kayıtlı son modele uygular: düğmeye bas, modeli üretirken kullandığın fotoğrafı gönder.
+- **Stüdyo:** Yazı kutusunun yanındaki **Stüdyo** düğmesi (veya menüdeki "Stüdyo") Telegram içinde tek sayfa açar: fotoğraftan üretme, dokuyu düzeltme, kemik, hareketleri canlı deneme, ışık ve fon seçme, görüntüyü ya da modeli sohbete gönderme. Sayfa yalnızca botun sahibine çalışır; kimliği Telegram'ın imzasıyla doğrulanır.
 - **Kalıcı kayıt:** Ayarların ve son ham model, sohbette sabitlenen "NOVA kayıt" mesajında durur. Sunucu uyuyup uyansa da oradan geri gelir. Bu mesajı silme veya sabitlemesini kaldırma.
 - Bota `.glb`, `.obj` veya `.stl` dosyası da gönderilebilir (en çok 20 MB); kemik ve animasyon GPU kullanmadan eklenir.
 
@@ -63,4 +64,4 @@ Gizli anahtarları GitHub'a yükleme.
 
 ## Test durumu
 
-Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Render üzerinde çalışıyor; gerçek GPU ile dokulu ve dokusuz üretim ve "3B aç" sayfası kullanımda görüldü. Doku netleştirme örnek modellerle ve gerçek bir fotoğraf-model çiftiyle denendi, gerçek bir servis dokusuyla henüz denenmedi.
+Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Render üzerinde çalışıyor; gerçek GPU ile dokulu ve dokusuz üretim ve "3B aç" sayfası kullanımda görüldü. Doku netleştirme örnek modellerle ve gerçek bir fotoğraf-model çiftiyle denendi, gerçek bir servis dokusuyla henüz denenmedi. Stüdyo sayfası gerçek sunucu kodu ve yazılımsal 3B çizimle denendi, gerçek telefonda henüz denenmedi.
