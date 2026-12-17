@@ -4,8 +4,8 @@ Telegram'a gönderilen fotoğrafı Hunyuan3D-2.1 veya TRELLIS ile 3B modele çev
 
 ## Kurulum (V1 veya V2 üstüne)
 
-1. Bu ZIP'i aç. İçinde 7 dosya var: `app.py`, `engines.py`, `model_tools.py`, `preview.py`, `viewer.html`, `requirements.txt`, `README.md`.
-2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 7 dosyayı birden seç, **Commit changes** de. Bir dosya eksik kalırsa bot açılmaz.
+1. Bu ZIP'i aç. İçinde 8 dosya var: `app.py`, `engines.py`, `model_tools.py`, `enhance.py`, `preview.py`, `viewer.html`, `requirements.txt`, `README.md`.
+2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 8 dosyayı birden seç, **Commit changes** de. Bir dosya eksik kalırsa bot açılmaz.
 3. Render otomatik dağıtım yapmıyorsa **Manual Deploy > Deploy latest commit** seç.
 4. Telegram'da `/start` yaz. Başlıkta "NOVA 3D AI V3" görünmeli.
 
@@ -48,6 +48,8 @@ Gizli anahtarları GitHub'a yükleme.
 - **Animasyon:** İnsan için Bekleme, Yürüme, Koşma, El sallama, Parmaklar, Zıplama, Dans, Kılıç, Savunma, Darbe, Düşme; nesne için Dönme, Süzülme, Zıplama. Hepsi aynı GLB'nin içindedir, seçtiğin ilk sırada gelir. Düşme yerde biter, oyunda döngüye alma.
 - **Önizleme:** Her modelden sonra dönen, seçili animasyonu oynatan bir görüntü gelir. Altındaki **3B aç** düğmesi modeli Telegram içinde açar; parmakla çevrilir, animasyonlar ve kemikler gezilir.
 - **Son modeli işle:** Son modeli yeni ayarlarla yeniden verir, GPU kotası harcamaz.
+- **Doku netleştirme:** Fotoğraftan üretilen dokulu modelde, fotoğraftaki yüz ve ayrıntılar modelin görünen yüzeyine kendiliğinden işlenir. Ayak altında kalan koyu gölge parçası silinir. GPU harcamaz. Fotoğraf modele güvenle oturtulamazsa doku olduğu gibi kalır ve mesajda yazar.
+- **Dokuyu düzelt:** Aynı işlemi kayıtlı son modele uygular: düğmeye bas, modeli üretirken kullandığın fotoğrafı gönder.
 - **Kalıcı kayıt:** Ayarların ve son ham model, sohbette sabitlenen "NOVA kayıt" mesajında durur. Sunucu uyuyup uyansa da oradan geri gelir. Bu mesajı silme veya sabitlemesini kaldırma.
 - Bota `.glb`, `.obj` veya `.stl` dosyası da gönderilebilir (en çok 20 MB); kemik ve animasyon GPU kullanmadan eklenir.
 
@@ -55,9 +57,10 @@ Gizli anahtarları GitHub'a yükleme.
 
 - Kemik ve animasyon yalnızca GLB biçiminde taşınır. Dokulu OBJ, resmiyle birlikte ZIP olarak gelir. STL doku taşımaz.
 - İnsan iskeleti ayakta duran, iki kollu ve iki bacaklı karakterler içindir. En iyi sonuç kolları gövdeden ayrı, boydan bir fotoğrafla alınır. Kollar gövdeye kaynamışsa gövdeyle birlikte hareket eder. Karakter algılanmazsa nesne iskeleti kullanılır. Dört ayaklı hayvan iskeleti yoktur. Bitişik çıkan parmaklar yan yana bölünür; el seçilemezse parmak kemiği eklenmez.
-- Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika, PRO 40 dakika. Kota bütün türler için ortaktır.
+- Doku netleştirme yalnızca fotoğrafta görünen tarafı düzeltir; sırt ve yanlar servisin ürettiği gibi kalır. Düz arka planlı fotoğraf ister. En iyi sonuç için fotoğrafı dosya olarak gönder, yerde gölge ve elde yay gibi ince eşya olmasın.
+- Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika; PRO üyelikte daha fazla (güncel süreye Hugging Face sayfasından bak). Kota bütün türler için ortaktır.
 - 20 MB'tan büyük ham model sabit mesaja sığmazsa yalnızca ayarlar saklanır.
 
 ## Test durumu
 
-Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Render üzerinde çalışıyor. Servislerin gerçek GPU ile üretimi henüz doğrulanmadı.
+Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Render üzerinde çalışıyor; gerçek GPU ile dokulu ve dokusuz üretim ve "3B aç" sayfası kullanımda görüldü. Doku netleştirme örnek modellerle ve gerçek bir fotoğraf-model çiftiyle denendi, gerçek bir servis dokusuyla henüz denenmedi.

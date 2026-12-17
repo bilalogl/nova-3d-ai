@@ -94,7 +94,7 @@ def run_trellis(space, image, quality):
     return pick(space.call('/generate_and_extract_glb', image=photo, multiimages=[], is_multiimage=False, seed=seed(),
                            ss_guidance_strength=7.5, ss_sampling_steps=steps, slat_guidance_strength=3.0,
                            slat_sampling_steps=steps, multiimage_algo='stochastic', mesh_simplify=0.95,
-                           texture_size=level(quality, 1024, 1024, 2048)), True)
+                           texture_size=level(quality, 1024, 2048, 2048)), True)
 
 
 def _hunyuan(endpoint, textured, steps=(15, 30, 50), octree=(128, 256, 384)):

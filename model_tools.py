@@ -303,6 +303,21 @@ def _decimate_attr(p, target, diag):
     return _compact(p)
 
 
+def shrink_textures(parts, limit, resample=1):
+    """Dokuları en çok limit piksele indirir. JPEG'ler belleği şişirmemek için doğrudan küçük açılır."""
+    while True:
+        img = next((v for p in parts for v in p.material.values() if hasattr(v, 'resize') and max(v.size) > limit), None)
+        if img is None:
+            return
+        size = tuple(max(1, round(n * limit / max(img.size))) for n in img.size)
+        if hasattr(img, 'draft'):
+            img.draft(None, (limit, limit))
+        new = img if img.size == size else img.resize(size, resample)
+        for p in parts:
+            for key in [k for k, v in p.material.items() if v is img]:
+                p.material[key] = new
+
+
 def optimize(parts, size):
     target, tex = SIZES[size]
     lo, hi = _extent(parts)
@@ -318,11 +333,7 @@ def optimize(parts, size):
         return parts
     if len(parts) == 1:
         parts[0] = _drop_floaters(parts[0], diag)
-    for p in parts:
-        for key, img in list(p.material.items()):
-            if hasattr(img, 'resize') and max(img.size) > tex:
-                k = tex / max(img.size)
-                p.material[key] = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))), 1)
+    shrink_textures(parts, tex)
     return parts
 
 
@@ -1576,7 +1587,7 @@ def animate(rig, first):
 
 # -------------------------------------------------------- dışa aktarma
 
-def write_glb(parts, path, rig=None, clips=()):
+def write_glb(parts, path, rig=None, clips=(), quality=88):
     doc = {'asset': {'version': '2.0', 'generator': 'NOVA 3D AI V3'}, 'scene': 0, 'scenes': [{'nodes': []}],
            'nodes': [], 'meshes': [{'name': 'NOVA', 'primitives': []}], 'accessors': [], 'bufferViews': [],
            'buffers': [{}], 'materials': []}
@@ -1613,7 +1624,7 @@ def write_glb(parts, path, rig=None, clips=()):
                 img.save(buf, 'PNG')
                 mime = 'image/png'
             else:
-                img.convert('RGB').save(buf, 'JPEG', quality=88)
+                img.convert('RGB').save(buf, 'JPEG', quality=quality)
                 mime = 'image/jpeg'
             doc.setdefault('images', []).append({'bufferView': view(buf.getvalue()), 'mimeType': mime})
             doc.setdefault('samplers', [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}])

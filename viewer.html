@@ -72,7 +72,7 @@ const show = g => {
   Object.assign(key.shadow.camera, { left: -2.5, right: 2.5, top: 3, bottom: -2, far: 14 }); S.add(key);
   const rim = new THREE.DirectionalLight(0xcfd8ff, 0.6); rim.position.set(-3, 2.5, -3); S.add(rim);
   const disc = new THREE.CircleGeometry(Math.max(1, wide * 0.62), 72);
-  const floor = new THREE.Mesh(disc, new THREE.MeshBasicMaterial({ color: 0x42454d })); floor.rotation.x = -Math.PI / 2; floor.position.y = -0.006; S.add(floor);
+  const floor = new THREE.Mesh(disc, new THREE.MeshBasicMaterial({ color: new THREE.Color(0x42454d).convertSRGBToLinear() })); floor.rotation.x = -Math.PI / 2; floor.position.y = -0.006; S.add(floor);
   const shade = new THREE.Mesh(disc, new THREE.ShadowMaterial({ opacity: 0.4 })); shade.rotation.x = -Math.PI / 2; shade.position.y = -0.002; shade.receiveShadow = true; S.add(shade);
 
   const mats = new Set(); let skin = null, back = false;

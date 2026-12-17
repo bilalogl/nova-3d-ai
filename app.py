@@ -12,6 +12,7 @@ import secrets
 import shutil
 import tempfile
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import requests
 from flask import Flask, abort, request, send_file
 
 from engines import ALIASES, ENGINES, MODEL_EXT, WAIT, generate
+from enhance import improve
 from model_tools import HUMAN_CLIPS, OBJECT_CLIPS, ModelError, convert, write_glb
 from preview import render
 
@@ -51,14 +53,15 @@ ROWS = [('mode', MODES[:3]), ('mode', MODES[3:]),
         ('clip', ('Dans', 'Dönme')),
         ('clip', ('Kılıç', 'Savunma', 'Darbe', 'Düşme'))]
 LABEL = {'mode': 'Tür', 'quality': 'Kalite', 'format': 'Biçim', 'size': 'Boyut', 'rig': 'Kemik', 'clip': 'Animasyon'}
-AGAIN, STATUS = 'Son modeli işle', 'Durum'
+AGAIN, REPAIR, STATUS = 'Son modeli işle', 'Dokuyu düzelt', 'Durum'
+waiting = {'until': 0.0}                 # "Dokuyu düzelt" sonrası beklenen fotoğraf
 
 
 def keyboard():
     def mark(key, text):
         return ('✅ ' if settings[key] == text else '') + text
     rows = [[mark(k, t) for t in names] for k, names in ROWS]
-    return {'keyboard': rows + [[AGAIN, STATUS]], 'resize_keyboard': True}
+    return {'keyboard': rows + [[AGAIN, REPAIR], [STATUS]], 'resize_keyboard': True}
 
 
 class TelegramError(RuntimeError):
@@ -323,29 +326,78 @@ def send_preview(chat, scene, out, sent, folder):
         app.logger.error('Önizleme hatası %s: %s', type(e).__name__, redact(str(e)))
 
 
+def free_memory():
+    """Küçük sunucuda belleği işletim sistemine geri verir."""
+    gc.collect()
+    try:
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except Exception:
+        pass
+
+
+WHY = {'doku yok': 'bu modelde doku yok', 'arka plan düz değil': 'fotoğrafın arka planı düz değil'}
+
+
+def polish(source, image, folder):
+    """Dokuyu kaynak fotoğrafla netleştirir: (model yolu, değişti mi, özet satırları). Hata çıkarsa model aynen kalır."""
+    try:
+        target = folder / 'duzeltilmis.glb'
+        done = improve(source, image, target)
+    except Exception as e:
+        app.logger.error('Doku düzeltme hatası %s: %s', type(e).__name__, redact(str(e)))
+        return source, False, ['Not: doku fotoğrafla netleştirilemedi.']
+    finally:
+        free_memory()
+    app.logger.info('Doku düzeltme: %s', done)
+    notes = []
+    if done['sharp']:
+        notes.append('Doku fotoğrafla netleştirildi.')
+    elif done['note'] != 'doku yok':
+        notes.append(f"Not: doku fotoğrafla netleştirilemedi, {WHY.get(done['note'], 'model fotoğrafla tam örtüşmedi')}.")
+    if done['slab']:
+        notes.append('Ayak altındaki gölge parçası silindi.')
+    changed = bool(done['sharp'] or done['slab'])
+    return (target if changed else source), changed, notes
+
+
 def process(chat, kind, file_id, suffix, opts):
-    """kind: 'image' (GPU ile üret), 'model' (gönderilen dosyayı işle), 'last' (son modeli yeniden işle)."""
+    """kind: 'image' (GPU ile üret), 'model' (gönderilen dosyayı işle), 'last' (son modeli yeniden işle),
+    'repair' (son modelin dokusunu gönderilen fotoğrafla düzelt)."""
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
+            tmp, extra = Path(tmp), []
             if kind == 'image':
                 send(chat, f"Fotoğraf alındı. {opts['mode']} ile model hazırlanıyor, birkaç dakika sürebilir.")
                 image = prepare_image(download(file_id), tmp / 'foto.png')
                 source = remember(generate(image, opts['mode'], opts['quality'], tmp))
                 save_record(source)                     # GPU harcandı: işleme yarıda kalsa da model kaybolmasın
+                if ENGINES[opts['mode']][2]:
+                    better, changed, extra = polish(source, image, tmp)
+                    if changed:
+                        source = remember(better)
+                        save_record(source)
             elif kind == 'model':
                 send(chat, 'Model dosyası alındı, işleniyor. GPU kullanılmıyor.')
                 source = tmp / ('gelen' + suffix)
                 source.write_bytes(download(file_id))
             else:
-                send(chat, 'Son model yeni ayarlarla işleniyor. GPU kullanılmıyor.')
+                send(chat, 'Fotoğraf alındı, son modelin dokusu düzeltiliyor. GPU kullanılmıyor.' if kind == 'repair' else
+                     'Son model yeni ayarlarla işleniyor. GPU kullanılmıyor.')
                 source = recalled_model(tmp)
                 if source is None:
                     raise ModelError('Kayıtlı model yok. Önce fotoğraf veya .glb dosyası gönder.')
+                if kind == 'repair':
+                    better, changed, extra = polish(source, prepare_image(download(file_id), tmp / 'foto.png'), tmp)
+                    if not changed:
+                        raise ModelError(' '.join(extra or ['Bu modelde doku yok, düzeltilecek bir şey bulunamadı.']).removeprefix('Not: ').capitalize()
+                                         + ' Modeli üretirken kullandığın fotoğrafı düz arka planla, dosya olarak gönder.')
+                    source = remember(better)
+                    save_record(source)
             out_dir = tmp / 'cikti'
             out_dir.mkdir()
             scene = {}
             out, notes = convert(source, out_dir, opts['format'], opts['size'], opts['rig'], opts['clip'], scene)
+            notes += extra
             if kind == 'model':
                 save_record(remember(source))           # ancak açılabildiyse: bozuk dosya son modeli silmesin
             if kind == 'image' and ENGINES[opts['mode']][2] and 'Doku: yok' in notes:
@@ -366,11 +418,7 @@ def process(chat, kind, file_id, suffix, opts):
             app.logger.error('Bildirim gönderilemedi: %s', redact(str(e2)))
     finally:
         lock.release()
-        gc.collect()
-        try:
-            ctypes.CDLL('libc.so.6').malloc_trim(0)      # küçük sunucuda belleği geri ver
-        except Exception:
-            pass
+        free_memory()
 
 
 # -------------------------------------------------------------------- menü
@@ -408,6 +456,7 @@ def status():
     lines += ['', 'Üretim devam ediyor.' if lock.locked() else 'Fotoğraf gönder, 3B modele çevireyim.']
     if last_model() or record['file']:
         lines.append(f'"{AGAIN}": kayıtlı modeli GPU harcamadan yeni ayarlarla verir.')
+        lines.append(f'"{REPAIR}": kayıtlı modelin bulanık dokusunu fotoğrafıyla netleştirir.')
     lines.append('.glb, .obj veya .stl dosyası da gönderebilirsin.')
     if not os.getenv('HF_TOKEN'):
         lines.append('Uyarı: HF_TOKEN tanımlı değil, GPU kotası çok düşük olur.')
@@ -423,10 +472,17 @@ def handle(msg, chat):
         app.logger.error('Kayıt okunamadı %s: %s', type(e).__name__, redact(str(e)))
     text = msg.get('text', '').replace('✅', '').strip()
     text = ALIASES.get(text, text)
+    repair, waiting['until'] = time.time() < waiting['until'], 0.0
     for key, names in ROWS:
         if text in names:
             send(chat, choose(key, text), True)
             return save_record()
+    if text == REPAIR:
+        if not (last_model() or record['file']):
+            return send(chat, 'Kayıtlı model yok. Önce fotoğraf veya .glb dosyası gönder.')
+        waiting['until'] = time.time() + 600
+        return send(chat, 'Şimdi son modeli üretirken kullandığın fotoğrafı gönder. Dosya olarak gönderirsen daha net olur. '
+                          'GPU harcanmaz.\nVazgeçersen başka bir düğmeye bas.')
     doc = msg.get('document') or {}
     suffix = Path(doc.get('file_name') or '').suffix.lower()
     if msg.get('photo'):
@@ -441,6 +497,8 @@ def handle(msg, chat):
         job = ('last', None, '')
     else:
         return send(chat, status(), True)
+    if repair and job[0] == 'image':
+        job = ('repair', *job[1:])
     if not lock.acquire(False):
         return send(chat, 'Önceki model hazırlanıyor, bitince tekrar gönder.')
     try:
