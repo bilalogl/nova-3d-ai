@@ -4,8 +4,8 @@ Telegram'a gönderilen fotoğrafı Hunyuan3D-2.1 veya TRELLIS ile 3B modele çev
 
 ## Kurulum (V1 veya V2 üstüne)
 
-1. Bu ZIP'i aç. İçinde 5 dosya var: `app.py`, `engines.py`, `model_tools.py`, `requirements.txt`, `README.md`.
-2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 5 dosyayı birden seç, **Commit changes** de. `engines.py` veya `model_tools.py` eksik kalırsa bot açılmaz.
+1. Bu ZIP'i aç. İçinde 7 dosya var: `app.py`, `engines.py`, `model_tools.py`, `preview.py`, `viewer.html`, `requirements.txt`, `README.md`.
+2. GitHub'da `bilalogl/nova-3d-ai` deposunu aç, **Add file > Upload files** de, 7 dosyayı birden seç, **Commit changes** de. Bir dosya eksik kalırsa bot açılmaz.
 3. Render otomatik dağıtım yapmıyorsa **Manual Deploy > Deploy latest commit** seç.
 4. Telegram'da `/start` yaz. Başlıkta "NOVA 3D AI V3" görünmeli.
 
@@ -24,7 +24,8 @@ Telegram webhook'u aynı kalır, yeniden kaydetmek gerekmez.
 | `HF_FAST_SPACE` | İsteğe bağlı, varsayılan `trellis-community/TRELLIS` |
 | `HF_API_NAME`, `HF_ARGS_JSON`, `HF_SHAPE_ARGS_JSON` | Artık okunmuyor, silmesen de olur |
 | `HF_EXTRA_ARGS` | Hunyuan türleri için ince ayar, ör. `{"guidance_scale": 7.5}` |
-| `MAX_FACES` | "Orijinal" boyutta üst sınır, varsayılan 300000 (512 MB bellek için) |
+| `PUBLIC_URL` | Yalnızca Render dışında: "3B aç" sayfasının https adresi |
+| `MAX_FACES` | "Orijinal" boyutta üst sınır, varsayılan 200000 (512 MB bellek için) |
 
 Gizli anahtarları GitHub'a yükleme.
 
@@ -45,6 +46,7 @@ Gizli anahtarları GitHub'a yükleme.
 - **Boyut:** Mobil (10 bin üçgen, 1024 px doku), Oyun (30 bin, 2048 px), Orijinal
 - **Kemik:** Kemiksiz, İnsan (gövdede 21 kemik, el başına 15 parmak kemiğine kadar; Mixamo düzeninde adlar), Nesne (2 kemik)
 - **Animasyon:** İnsan için Bekleme, Yürüme, Koşma, El sallama, Parmaklar, Zıplama, Dans; nesne için Dönme, Süzülme, Zıplama. Hepsi aynı GLB'nin içindedir, seçtiğin ilk sırada gelir.
+- **Önizleme:** Her modelden sonra dönen, seçili animasyonu oynatan bir görüntü gelir. Altındaki **3B aç** düğmesi modeli Telegram içinde açar; parmakla çevrilir, animasyonlar ve kemikler gezilir.
 - **Son modeli işle:** Son modeli yeni ayarlarla yeniden verir, GPU kotası harcamaz. Sunucu yeniden başlarsa kayıt silinir.
 - Bota `.glb`, `.obj` veya `.stl` dosyası da gönderilebilir (en çok 20 MB); kemik ve animasyon GPU kullanmadan eklenir.
 

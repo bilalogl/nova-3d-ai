@@ -1,6 +1,9 @@
 """NOVA 3D AI V3 - Telegram botu: fotoğraf -> 3B model -> kemik, animasyon, optimizasyon."""
 import ctypes
 import gc
+import hashlib
+import hmac
+import json
 import logging
 import os
 import re
@@ -12,16 +15,23 @@ from collections import deque
 from pathlib import Path
 
 import requests
-from flask import Flask, abort, request
+from flask import Flask, abort, request, send_file
 
 from engines import ALIASES, ENGINES, MODEL_EXT, WAIT, generate
-from model_tools import HUMAN_CLIPS, OBJECT_CLIPS, ModelError, convert
+from model_tools import HUMAN_CLIPS, OBJECT_CLIPS, ModelError, convert, write_glb
+from preview import render
 
+try:
+    ctypes.CDLL('libc.so.6').mallopt(-8, 2)              # M_ARENA_MAX: iş parçacıkları belleği şişirmesin
+except Exception:
+    pass
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
 lock = threading.Lock()
 seen = deque(maxlen=200)                 # Telegram aynı güncellemeyi tekrar gönderebilir
 LAST = Path(tempfile.gettempdir()) / 'nova_son_model'
+SHOW = Path(tempfile.gettempdir()) / 'nova_goster'      # "3B aç" sayfasının modelleri
+site = {'url': (os.getenv('PUBLIC_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').rstrip('/')}
 UPLOAD_LIMIT = 50 * 1024 * 1024          # Telegram botlarının gönderme sınırı
 DOWNLOAD_LIMIT = 20 * 1024 * 1024        # Telegram botlarının indirme sınırı
 
@@ -141,6 +151,55 @@ def last_model():
     return next(iter(LAST.glob('ham.*')), None) if LAST.is_dir() else None
 
 
+# ---------------------------------------------------------------- önizleme
+
+def sign(key):
+    return hmac.new(os.getenv('WEBHOOK_SECRET', '').encode(), key.encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def shown(key):
+    return SHOW / (hashlib.sha256(key.encode()).hexdigest()[:32] + '.glb')
+
+
+def keep_shown(key, data):
+    SHOW.mkdir(parents=True, exist_ok=True)
+    tmp = SHOW / (secrets.token_hex(8) + '.tmp')
+    tmp.write_bytes(data)
+    tmp.replace(shown(key))
+    for old in sorted(SHOW.glob('*.glb'), key=lambda p: -p.stat().st_mtime)[6:]:
+        old.unlink(missing_ok=True)
+    return shown(key)
+
+
+def send_preview(chat, scene, out, sent, folder):
+    """Dönen önizlemeyi ve "3B aç" düğmesini gönderir. Hata çıkarsa dosya zaten gitmiştir, yalnızca kaydedilir."""
+    try:
+        gif = render(scene['parts'], folder / 'onizleme.gif', scene['rig'], scene['clip'])
+        markup = None
+        if site['url'].startswith('https://'):
+            # GLB'nin kendisi Telegram'da durur: sunucu yeniden başlasa da bağlantı modeli oradan geri alır.
+            file_id = (sent.get('document') or {}).get('file_id')
+            if out.suffix == '.glb' and file_id and out.stat().st_size <= DOWNLOAD_LIMIT:
+                key, glb = 't-' + file_id, out
+            else:
+                key = 'y-' + secrets.token_urlsafe(16)
+                glb = out if out.suffix == '.glb' else write_glb(scene['parts'], folder / 'goster.glb')
+            keep_shown(key, glb.read_bytes())
+            markup = {'inline_keyboard': [[{'text': '3B aç', 'web_app': {'url': f"{site['url']}/goster/{sign(key)}/{key}"}}]]}
+
+        def animation(**extra):
+            with open(gif, 'rb') as f:
+                telegram('sendAnimation', data={'chat_id': chat, **extra}, files={'animation': ('onizleme.gif', f, 'image/gif')})
+        if markup is None:
+            return animation()
+        try:
+            animation(reply_markup=json.dumps(markup), caption='Parmakla çevirmek için "3B aç" düğmesine bas.')
+        except RuntimeError:
+            animation()
+    except Exception as e:
+        app.logger.error('Önizleme hatası %s: %s', type(e).__name__, redact(str(e)))
+
+
 def process(chat, kind, file_id, suffix, opts):
     """kind: 'image' (GPU ile üret), 'model' (gönderilen dosyayı işle), 'last' (son modeli yeniden işle)."""
     try:
@@ -152,9 +211,8 @@ def process(chat, kind, file_id, suffix, opts):
                 source = remember(generate(image, opts['mode'], opts['quality'], tmp))
             elif kind == 'model':
                 send(chat, 'Model dosyası alındı, işleniyor. GPU kullanılmıyor.')
-                raw = tmp / ('gelen' + suffix)
-                raw.write_bytes(download(file_id))
-                source = remember(raw)
+                source = tmp / ('gelen' + suffix)
+                source.write_bytes(download(file_id))
             else:
                 send(chat, 'Son model yeni ayarlarla işleniyor. GPU kullanılmıyor.')
                 source = last_model()
@@ -162,7 +220,10 @@ def process(chat, kind, file_id, suffix, opts):
                     raise ModelError('Kayıtlı model yok. Önce fotoğraf veya .glb dosyası gönder.')
             out_dir = tmp / 'cikti'
             out_dir.mkdir()
-            out, notes = convert(source, out_dir, opts['format'], opts['size'], opts['rig'], opts['clip'])
+            scene = {}
+            out, notes = convert(source, out_dir, opts['format'], opts['size'], opts['rig'], opts['clip'], scene)
+            if kind == 'model':
+                remember(source)                        # ancak açılabildiyse: bozuk dosya son modeli silmesin
             if kind == 'image' and ENGINES[opts['mode']][2] and 'Doku: yok' in notes:
                 notes.append('Not: Servis bu kez doku döndürmedi.')
             if out.stat().st_size > UPLOAD_LIMIT:
@@ -170,8 +231,9 @@ def process(chat, kind, file_id, suffix, opts):
                                  f'"{AGAIN}" düğmesine bas.')
             caption = 'NOVA 3D AI\n' + '\n'.join(notes)
             with open(out, 'rb') as f:
-                telegram('sendDocument', data={'chat_id': chat, 'caption': caption[:1000]},
-                         files={'document': (out.name, f)})
+                sent = telegram('sendDocument', data={'chat_id': chat, 'caption': caption[:1000]},
+                                files={'document': (out.name, f)})
+            send_preview(chat, scene, out, sent or {}, tmp)
     except Exception as e:
         app.logger.error('Model hatası %s: %s', type(e).__name__, redact(str(e)))
         try:
@@ -262,6 +324,35 @@ def health():
     return 'NOVA 3D AI V3 online'
 
 
+def checked(sig, key):
+    if not re.fullmatch(r'[ty]-[A-Za-z0-9_-]{8,250}', key) or not hmac.compare_digest(sig.encode(), sign(key).encode()):
+        abort(404)
+
+
+@app.get('/goster/<sig>/<key>')
+def viewer(sig, key):
+    checked(sig, key)
+    return send_file(Path(__file__).with_name('viewer.html'), mimetype='text/html', max_age=0)
+
+
+@app.get('/goster/<sig>/<key>/model.glb')
+def viewer_model(sig, key):
+    checked(sig, key)
+    path = shown(key)
+    if not path.is_file():
+        if not key.startswith('t-'):
+            abort(404)
+        try:
+            data = download(key[2:])
+        except Exception as e:
+            app.logger.error('Önizleme modeli alınamadı %s: %s', type(e).__name__, redact(str(e)))
+            abort(502)
+        if data[:4] != b'glTF':
+            abort(404)
+        path = keep_shown(key, data)
+    return send_file(path, mimetype='model/gltf-binary', max_age=86400)
+
+
 @app.post('/webhook')
 def webhook():
     secret = os.getenv('WEBHOOK_SECRET', '')
@@ -273,6 +364,8 @@ def webhook():
     chat = (msg.get('chat') or {}).get('id')
     if not chat or str(chat) != os.getenv('OWNER_CHAT_ID'):
         return 'ok'
+    if not site['url'] and request.host.partition(':')[0] not in ('localhost', '127.0.0.1'):
+        site['url'] = 'https://' + request.host
     uid = update.get('update_id')
     if uid is not None:
         if uid in seen:

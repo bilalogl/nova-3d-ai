@@ -16,7 +16,7 @@ import numpy as np
 # Boyut seçeneği -> (hedef üçgen sayısı, en büyük doku kenarı)
 SIZES = {'Mobil': (10_000, 1024), 'Oyun': (30_000, 2048), 'Orijinal': (None, None)}
 # 'Orijinal' seçiliyken bile aşılmayan sınır: 512 MB bellekli sunucu bundan büyük modeli işleyemez.
-MAX_FACES = int(os.getenv('MAX_FACES', '300000'))
+MAX_FACES = int(os.getenv('MAX_FACES', '200000'))
 HUMAN_CLIPS = ('Bekleme', 'Yürüme', 'Koşma', 'El sallama', 'Parmaklar', 'Zıplama', 'Dans')
 OBJECT_CLIPS = ('Dönme', 'Süzülme', 'Zıplama')
 FPS = 24
@@ -1674,8 +1674,8 @@ def write_obj(parts, folder, stem='nova'):
 
 # ------------------------------------------------------------ giriş noktası
 
-def convert(source, folder, fmt='GLB', size='Oyun', rig='Kemiksiz', clip='Durağan'):
-    """Modeli işler. (çıktı yolu, özet satırları) döndürür."""
+def convert(source, folder, fmt='GLB', size='Oyun', rig='Kemiksiz', clip='Durağan', scene=None):
+    """Modeli işler. (çıktı yolu, özet satırları) döndürür; scene verilirse önizleme için sahneyi de doldurur."""
     parts = load(source)
     before = faces_total(parts)
     parts = optimize(parts, size)
@@ -1697,6 +1697,8 @@ def convert(source, folder, fmt='GLB', size='Oyun', rig='Kemiksiz', clip='Durağ
         notes.append('Doku: yok')
 
     folder = Path(folder)
+    if scene is not None:
+        scene.update(parts=parts, rig=None, clip=None)
     if fmt == 'STL':
         return write_stl(parts, folder / 'nova.stl'), notes
     if fmt == 'OBJ':
@@ -1723,4 +1725,6 @@ def convert(source, folder, fmt='GLB', size='Oyun', rig='Kemiksiz', clip='Durağ
     if built and clip != 'Durağan':
         clips = animate(built, clip)
         notes.append('Animasyonlar: ' + ', '.join(c[0] for c in clips))
+    if scene is not None:
+        scene.update(rig=built, clip=clips[0] if clips else None)
     return write_glb(parts, folder / 'nova.glb', built, clips), notes

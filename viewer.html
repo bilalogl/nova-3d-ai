@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>NOVA 3D AI</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<meta name="robots" content="noindex">
+<style>
+:root{color-scheme:dark;--bg:#2c2e34;--deep:#1f2126;--ink:#f4f5f7;--soft:#b4b8c2;--on:#e8eaee}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,sans-serif;overflow:hidden}
+main{height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto}
+#stage{position:relative}
+#stage canvas{position:absolute;inset:0;width:100%!important;height:100%!important;touch-action:none;display:block}
+#msg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:28px;color:var(--soft)}
+footer{background:var(--deep);padding:10px 10px 14px}
+.row{display:flex;gap:6px;max-width:760px;margin:0 auto}
+#clips{overflow-x:auto;scrollbar-width:none;margin-bottom:4px}
+button{font:600 14px/1 system-ui,sans-serif;color:var(--ink);background:none;border:0;min-height:44px;padding:0 14px;border-radius:8px;white-space:nowrap}
+button:focus-visible{outline:2px solid var(--on);outline-offset:-2px}
+#clips button{background:var(--bg);flex:1 0 auto}
+#clips button[aria-pressed=true]{background:var(--on);color:#1f2126}
+#tools button{flex:1 1 0;padding:0 2px;color:var(--soft);font-weight:500}
+#tools button[aria-pressed=true]{color:var(--ink);text-decoration:underline;text-underline-offset:6px;text-decoration-thickness:2px}
+</style>
+</head>
+<body>
+<main>
+  <div id="stage"><div id="msg" role="status">Model yükleniyor</div></div>
+  <footer>
+    <div class="row" id="clips" role="group" aria-label="Animasyon"></div>
+    <div class="row" id="tools" role="group" aria-label="Görünüm">
+      <button id="spin" aria-pressed="false">Döndür</button>
+      <button id="hand" aria-pressed="false" hidden>Ele bak</button>
+      <button id="bones" aria-pressed="false" hidden>Kemikler</button>
+      <button id="wire" aria-pressed="false">Tel kafes</button>
+      <button id="reset">Önden</button>
+    </div>
+  </footer>
+</main>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id), msg = $('msg'), stage = $('stage');
+const say = t => { msg.style.display = 'grid'; msg.textContent = t; };
+const app = window.Telegram && Telegram.WebApp;
+try { app.ready(); app.expand(); app.disableVerticalSwipes(); } catch (e) { /* Telegram dışında da açılır */ }
+const press = (id, v) => $(id).setAttribute('aria-pressed', v);
+
+const show = g => {
+  const R = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  R.setPixelRatio(Math.min(devicePixelRatio || 1, 2)); R.outputEncoding = THREE.sRGBEncoding;
+  R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFSoftShadowMap;
+  stage.appendChild(R.domElement);
+  const S = new THREE.Scene(), cam = new THREE.PerspectiveCamera(32, 1, 0.01, 200);
+  const C = new THREE.OrbitControls(cam, R.domElement);
+  C.enableDamping = true; C.enablePan = false; C.autoRotateSpeed = 1.8;
+
+  // Ölçüyü 2 birim boya getir: her model aynı ışık ve kadrajla görünsün.
+  const box = new THREE.Box3().setFromObject(g.scene), size = box.getSize(new THREE.Vector3());
+  const tall = size.y || 1, k = 2 / Math.max(tall, size.x, size.z), root = new THREE.Group();
+  root.scale.setScalar(k); root.add(g.scene); S.add(root);
+  const h = tall * k, wide = Math.hypot(size.x, size.z) * k;
+
+  S.add(new THREE.HemisphereLight(0xffffff, 0x565a66, 0.85));
+  const key = new THREE.DirectionalLight(0xffffff, 1.25); key.position.set(2.2, 4.2, 3.4); key.castShadow = true;
+  key.shadow.mapSize.set(1024, 1024); key.shadow.normalBias = 0.02; key.shadow.bias = -0.0005;
+  Object.assign(key.shadow.camera, { left: -2.5, right: 2.5, top: 3, bottom: -2, far: 14 }); S.add(key);
+  const rim = new THREE.DirectionalLight(0xcfd8ff, 0.6); rim.position.set(-3, 2.5, -3); S.add(rim);
+  const disc = new THREE.CircleGeometry(Math.max(1, wide * 0.62), 72);
+  const floor = new THREE.Mesh(disc, new THREE.MeshBasicMaterial({ color: 0x42454d })); floor.rotation.x = -Math.PI / 2; floor.position.y = -0.006; S.add(floor);
+  const shade = new THREE.Mesh(disc, new THREE.ShadowMaterial({ opacity: 0.4 })); shade.rotation.x = -Math.PI / 2; shade.position.y = -0.002; shade.receiveShadow = true; S.add(shade);
+
+  const mats = new Set(); let skin = null, back = false;
+  g.scene.traverse(o => { if (!o.isMesh) return; if (o.isSkinnedMesh && !skin) skin = o;
+    o.castShadow = o.receiveShadow = true; o.frustumCulled = false; [].concat(o.material).forEach(m => mats.add(m)); });
+  mats.forEach(m => { m.metalness = Math.min(m.metalness || 0, 0.35); m.roughness = Math.max(m.roughness || 0, 0.45); });
+
+  const bones = skin ? skin.skeleton.bones : [], sticks = [], up = new THREE.Vector3(0, 1, 0);
+  const at = n => { const b = bones.find(x => x.name === n); return b && b.getWorldPosition(new THREE.Vector3()); };
+  S.updateMatrixWorld(true);
+  const foot = at('LeftFoot'), toe = at('LeftToeBase'); if (foot && toe) back = toe.z < foot.z;   // arkası dönük model
+  if (bones.length > 2) {
+    $('bones').hidden = false;
+    for (const b of bones) {
+      const finger = /Hand(Thumb|Index|Middle|Ring|Pinky)/.test(b.name), kids = b.children.filter(c => c.isBone).map(c => c.position);
+      const ends = kids.length ? kids : finger ? [b.position.clone().multiplyScalar(0.8)] : [];
+      const paint = new THREE.MeshBasicMaterial({ color: finger ? 0xffd84a : 0xffffff, depthTest: false, transparent: true });
+      const w = (finger ? 0.0035 : 0.011) / k, dot = new THREE.Mesh(new THREE.SphereGeometry(w * 1.7, 10, 8), paint);
+      dot.renderOrder = 9; b.add(dot); sticks.push(dot);
+      for (const e of ends) { const n = e.length(); if (n * k < 1e-4) continue;
+        const bar = new THREE.Mesh(new THREE.CylinderGeometry(w * 0.35, w, n, 8), paint);
+        bar.quaternion.setFromUnitVectors(up, e.clone().normalize()); bar.position.copy(e).multiplyScalar(0.5); bar.renderOrder = 9; b.add(bar); sticks.push(bar); }
+    }
+    sticks.forEach(o => o.visible = false);
+  }
+  const hand = bones.find(b => b.name === 'LeftHandMiddle1'); $('hand').hidden = !hand;
+
+  const jump = g.animations.length ? 1.3 : 1.12;
+  const home = side => {
+    const a = stage.clientWidth / Math.max(stage.clientHeight, 1), dir = back ? -1 : 1;
+    const need = Math.max(h * jump, wide * 1.05 / a) / (2 * Math.tan(cam.fov * Math.PI / 360)) + wide * 0.25;
+    C.minDistance = need * 0.25; C.maxDistance = need * 2;
+    C.target.set(0, h * (jump > 1.2 ? 0.58 : 0.5), 0); cam.position.set(need * side * dir, h * 0.66, need * Math.sqrt(1 - side * side) * dir); C.update();
+  };
+  const M = new THREE.AnimationMixer(g.scene); let now = null;
+  const play = n => {
+    const clip = g.animations.find(c => c.name === n), next = clip && M.clipAction(clip);
+    if (next !== now || !next) {
+      if (next) { next.reset().play(); if (now) next.crossFadeFrom(now, 0.3, false); } else { M.stopAllAction(); if (skin) skin.skeleton.pose(); }
+      now = next || null;
+    }
+    for (const b of $('clips').children) b.setAttribute('aria-pressed', b.textContent === n);
+  };
+  if (g.animations.length) for (const n of [...g.animations.map(c => c.name), 'Durağan']) {
+    const b = document.createElement('button'); b.textContent = n; b.onclick = () => play(n); $('clips').append(b); }
+  const spin = v => { C.autoRotate = v; press('spin', v); };
+  const toggle = (id, f) => $(id).onclick = () => { const v = $(id).getAttribute('aria-pressed') !== 'true'; press(id, v); f(v); };
+  toggle('spin', spin); toggle('wire', v => mats.forEach(m => m.wireframe = v));
+  toggle('bones', v => { sticks.forEach(o => o.visible = v); mats.forEach(m => { m.transparent = v; m.opacity = v ? 0.5 : 1; m.needsUpdate = true; }); });
+  const spot = new THREE.Vector3(), step = new THREE.Vector3(); let look = false;
+  toggle('hand', v => { look = v; if (!v) return home(0.36); spin(false); hand.getWorldPosition(spot);
+    C.minDistance = 0.3; C.target.copy(spot); const d = back ? -1 : 1; cam.position.set(spot.x + 0.25 * d, spot.y + 0.2, spot.z + 0.8 * d); C.update(); });
+  $('reset').onclick = () => { look = false; press('hand', false); spin(false); home(0); };
+  R.domElement.addEventListener('pointerdown', () => spin(false));
+  const fit = () => { const w = stage.clientWidth, t = stage.clientHeight; if (!w || !t) return; R.setSize(w, t, false); cam.aspect = w / t; cam.updateProjectionMatrix(); };
+  new ResizeObserver(fit).observe(stage); fit(); home(0.36);
+  if (g.animations.length) play(g.animations[0].name);
+  spin(!matchMedia('(prefers-reduced-motion:reduce)').matches); msg.style.display = 'none';
+  const clock = new THREE.Clock();
+  R.setAnimationLoop(() => { M.update(Math.min(clock.getDelta(), 0.1));
+    if (look) { hand.getWorldPosition(spot); step.copy(spot).sub(C.target).multiplyScalar(0.25); C.target.add(step); cam.position.add(step); }
+    C.update(); R.render(S, cam); });
+};
+if (!window.THREE || !THREE.GLTFLoader || !THREE.OrbitControls) say('3B kitaplığı yüklenemedi. İnterneti kontrol edip yeniden aç.');
+else {
+  const slow = setTimeout(() => say('Sunucu uyanıyor, bir dakika kadar sürebilir'), 6000);
+  fetch(location.pathname.replace(/\/$/, '') + '/model.glb').then(r => { clearTimeout(slow);
+    if (r.status === 404) throw 'Bu önizleme artık sunucuda yok. Modelin .glb dosyasını bota göndererek yeniden oluşturabilirsin.';
+    if (!r.ok) throw 'Model alınamadı. Biraz sonra yeniden dene.'; return r.arrayBuffer(); })
+  .then(b => new THREE.GLTFLoader().parse(b, '', g => { try { show(g); } catch (e) { say('Bu cihaz 3B gösterimi açamadı.'); } }, () => say('Model dosyası açılamadı.')))
+  .catch(e => { clearTimeout(slow); say(typeof e === 'string' ? e : 'Bağlantı kurulamadı. Biraz sonra yeniden dene.'); });
+}
+}
+</script>
+</body>
+</html>
