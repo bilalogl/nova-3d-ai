@@ -45,9 +45,10 @@ Gizli anahtarları GitHub'a yükleme.
 - **Düşük / Orta / Yüksek**, **GLB / OBJ / STL**
 - **Boyut:** Mobil (10 bin üçgen, 1024 px doku), Oyun (30 bin, 2048 px), Orijinal
 - **Kemik:** Kemiksiz, İnsan (gövdede 21 kemik, el başına 15 parmak kemiğine kadar; Mixamo düzeninde adlar), Nesne (2 kemik)
-- **Animasyon:** İnsan için Bekleme, Yürüme, Koşma, El sallama, Parmaklar, Zıplama, Dans; nesne için Dönme, Süzülme, Zıplama. Hepsi aynı GLB'nin içindedir, seçtiğin ilk sırada gelir.
+- **Animasyon:** İnsan için Bekleme, Yürüme, Koşma, El sallama, Parmaklar, Zıplama, Dans, Kılıç, Savunma, Darbe, Düşme; nesne için Dönme, Süzülme, Zıplama. Hepsi aynı GLB'nin içindedir, seçtiğin ilk sırada gelir. Düşme yerde biter, oyunda döngüye alma.
 - **Önizleme:** Her modelden sonra dönen, seçili animasyonu oynatan bir görüntü gelir. Altındaki **3B aç** düğmesi modeli Telegram içinde açar; parmakla çevrilir, animasyonlar ve kemikler gezilir.
-- **Son modeli işle:** Son modeli yeni ayarlarla yeniden verir, GPU kotası harcamaz. Sunucu yeniden başlarsa kayıt silinir.
+- **Son modeli işle:** Son modeli yeni ayarlarla yeniden verir, GPU kotası harcamaz.
+- **Kalıcı kayıt:** Ayarların ve son ham model, sohbette sabitlenen "NOVA kayıt" mesajında durur. Sunucu uyuyup uyansa da oradan geri gelir. Bu mesajı silme veya sabitlemesini kaldırma.
 - Bota `.glb`, `.obj` veya `.stl` dosyası da gönderilebilir (en çok 20 MB); kemik ve animasyon GPU kullanmadan eklenir.
 
 ## Sınırlar
@@ -55,7 +56,7 @@ Gizli anahtarları GitHub'a yükleme.
 - Kemik ve animasyon yalnızca GLB biçiminde taşınır. Dokulu OBJ, resmiyle birlikte ZIP olarak gelir. STL doku taşımaz.
 - İnsan iskeleti ayakta duran, iki kollu ve iki bacaklı karakterler içindir. En iyi sonuç kolları gövdeden ayrı, boydan bir fotoğrafla alınır. Kollar gövdeye kaynamışsa gövdeyle birlikte hareket eder. Karakter algılanmazsa nesne iskeleti kullanılır. Dört ayaklı hayvan iskeleti yoktur. Bitişik çıkan parmaklar yan yana bölünür; el seçilemezse parmak kemiği eklenmez.
 - Ücretsiz GPU günlük kotayla sınırlıdır: girişsiz 2 dakika, ücretsiz hesap 5 dakika, PRO 40 dakika. Kota bütün türler için ortaktır.
-- Ayarlar bellekte tutulur, yeniden başlatmada sıfırlanır.
+- 20 MB'tan büyük ham model sabit mesaja sığmazsa yalnızca ayarlar saklanır.
 
 ## Test durumu
 

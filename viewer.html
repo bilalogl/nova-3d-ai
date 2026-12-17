@@ -110,6 +110,7 @@ const show = g => {
   const M = new THREE.AnimationMixer(g.scene); let now = null;
   const play = n => {
     const clip = g.animations.find(c => c.name === n), next = clip && M.clipAction(clip);
+    if (next && n === 'Düşme') { next.setLoop(THREE.LoopOnce); next.clampWhenFinished = true; if (next === now) next.reset().play(); }   // yerde kalır
     if (next !== now || !next) {
       if (next) { next.reset().play(); if (now) next.crossFadeFrom(now, 0.3, false); } else { M.stopAllAction(); if (skin) skin.skeleton.pose(); }
       now = next || null;

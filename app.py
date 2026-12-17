@@ -1,6 +1,7 @@
 """NOVA 3D AI V3 - Telegram botu: fotoğraf -> 3B model -> kemik, animasyon, optimizasyon."""
 import ctypes
 import gc
+import gzip
 import hashlib
 import hmac
 import json
@@ -35,6 +36,7 @@ site = {'url': (os.getenv('PUBLIC_URL') or os.getenv('RENDER_EXTERNAL_URL') or '
 UPLOAD_LIMIT = 50 * 1024 * 1024          # Telegram botlarının gönderme sınırı
 DOWNLOAD_LIMIT = 20 * 1024 * 1024        # Telegram botlarının indirme sınırı
 
+
 # ------------------------------------------------------------------ ayarlar
 settings = {'mode': 'TRELLIS', 'quality': 'Orta', 'format': 'GLB', 'size': 'Oyun',
             'rig': 'Kemiksiz', 'clip': 'Durağan'}
@@ -46,7 +48,8 @@ ROWS = [('mode', MODES[:3]), ('mode', MODES[3:]),
         ('rig', ('Kemiksiz', 'İnsan', 'Nesne')),
         ('clip', ('Durağan', 'Bekleme', 'Yürüme', 'Koşma')),
         ('clip', ('El sallama', 'Parmaklar', 'Zıplama')),
-        ('clip', ('Dans', 'Dönme'))]
+        ('clip', ('Dans', 'Dönme')),
+        ('clip', ('Kılıç', 'Savunma', 'Darbe', 'Düşme'))]
 LABEL = {'mode': 'Tür', 'quality': 'Kalite', 'format': 'Biçim', 'size': 'Boyut', 'rig': 'Kemik', 'clip': 'Animasyon'}
 AGAIN, STATUS = 'Son modeli işle', 'Durum'
 
@@ -58,10 +61,20 @@ def keyboard():
     return {'keyboard': rows + [[AGAIN, STATUS]], 'resize_keyboard': True}
 
 
+class TelegramError(RuntimeError):
+    def __init__(self, method, status, reason=''):
+        super().__init__(f'Telegram HTTP {status} ({method}) {reason}'.strip())
+        self.status, self.reason = status, reason.lower()
+
+
 def telegram(method, **kwargs):
     r = requests.post(f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/{method}", timeout=180, **kwargs)
     if not r.ok:
-        raise RuntimeError(f'Telegram HTTP {r.status_code} ({method})')
+        try:
+            reason = str(r.json().get('description', ''))[:200]
+        except ValueError:
+            reason = ''
+        raise TelegramError(method, r.status_code, reason)
     return r.json()['result']
 
 
@@ -135,6 +148,103 @@ def download(file_id):
     return r.content
 
 
+# ------------------------------------------------------------- kalıcı kayıt
+# Ücretsiz sunucu uyuyunca diski ve belleği silinir. Ayarlar ve son ham model, sohbette sabitlenmiş tek bir
+# mesajda durur: ayarlar mesaj metninde, model mesajın dosyasında. Sunucu uyanınca oradan geri okunur.
+MARK = '📌 NOVA kayıt (silme)'
+record = {'loaded': False, 'id': None, 'file': None, 'name': '', 'text': None}
+record_lock = threading.RLock()
+
+
+def record_text():
+    return '\n'.join([MARK, 'Ayarların ve son modelin burada durur.', ''] + [f'{LABEL[k]}: {v}' for k, v in settings.items()])
+
+
+def restore():
+    """Sunucu yeni uyandıysa kaydı sabitlenmiş mesajdan okur. Telegram'a ulaşılamazsa sonraki mesajda yeniden dener."""
+    with record_lock:
+        if record['loaded']:
+            return
+        pin = telegram('getChat', json={'chat_id': os.environ['OWNER_CHAT_ID']}).get('pinned_message') or {}
+        text = pin.get('caption') or pin.get('text') or ''
+        record['loaded'] = True
+        if not text.startswith(MARK):
+            return
+        allowed = {}
+        for key, names in ROWS:
+            allowed.setdefault(key, set()).update(names)
+        for key, label in LABEL.items():
+            m = re.search(rf'^{label}: (.+)$', text, re.M)
+            if m and m.group(1).strip() in allowed[key]:
+                settings[key] = m.group(1).strip()
+        doc = pin.get('document') or {}
+        record.update(id=pin.get('message_id'), file=doc.get('file_id'), name=doc.get('file_name') or '', text=text)
+
+
+def save_record(model=None):
+    """Ayarları, verilirse yeni ham modeli de kayda yazar. Kayıt tutulamazsa bot yine çalışır."""
+    chat = os.environ['OWNER_CHAT_ID']
+    try:
+        with record_lock:
+            restore()
+            text = record_text()
+            if model is not None:
+                name, data = 'nova-kayit' + model.suffix.lower(), model.read_bytes()
+                if len(data) > DOWNLOAD_LIMIT - 2**19:
+                    name, data = name + '.gz', gzip.compress(data, 4)
+                if len(data) > DOWNLOAD_LIMIT - 2**19:
+                    app.logger.warning('Ham model kayıt için çok büyük: %s MB', len(data) >> 20)
+                    model = None
+            if model is None:
+                if record['id'] is None:
+                    new = telegram('sendMessage', json={'chat_id': chat, 'text': text, 'disable_notification': True})
+                elif text == record['text']:
+                    return
+                else:
+                    kind = ('editMessageCaption', 'caption') if record['file'] else ('editMessageText', 'text')
+                    try:
+                        telegram(kind[0], json={'chat_id': chat, 'message_id': record['id'], kind[1]: text})
+                        record['text'] = text
+                        return
+                    except TelegramError as e:
+                        if 'not modified' in e.reason:
+                            record['text'] = text
+                            return
+                        if e.status != 400:             # geçici sorun: eldeki kayda dokunma
+                            raise
+                    # Kayıt mesajı silinmiş: modelin dosya numarası hâlâ geçerli, yeniden yüklemeden taşı.
+                    if record['file']:
+                        new = telegram('sendDocument', json={'chat_id': chat, 'document': record['file'], 'caption': text,
+                                                             'disable_notification': True})
+                    else:
+                        new = telegram('sendMessage', json={'chat_id': chat, 'text': text, 'disable_notification': True})
+            else:
+                new = None
+                if record['file']:
+                    media = {'type': 'document', 'media': 'attach://kayit', 'caption': text}
+                    try:
+                        new = telegram('editMessageMedia', data={'chat_id': chat, 'message_id': record['id'], 'media': json.dumps(media)},
+                                       files={'kayit': (name, data)})
+                    except TelegramError as e:
+                        if e.status != 400:
+                            raise
+                if not new:
+                    new = telegram('sendDocument', data={'chat_id': chat, 'caption': text, 'disable_notification': 'true'},
+                                   files={'document': (name, data)})
+                record['file'], record['name'] = (new.get('document') or {}).get('file_id'), name
+            old, fresh = record['id'], new.get('message_id')
+            record.update(id=fresh, text=text)
+            if fresh and fresh != old:
+                telegram('pinChatMessage', json={'chat_id': chat, 'message_id': fresh, 'disable_notification': True})
+                if old:
+                    try:
+                        telegram('deleteMessage', json={'chat_id': chat, 'message_id': old})
+                    except TelegramError:
+                        pass
+    except Exception as e:
+        app.logger.error('Kayıt yazılamadı %s: %s', type(e).__name__, redact(str(e)))
+
+
 def remember(path):
     """Ham modeli sakla: biçim/kemik/animasyon değişince GPU harcamadan yeniden işlenir."""
     LAST.mkdir(parents=True, exist_ok=True)
@@ -149,6 +259,19 @@ def remember(path):
 
 def last_model():
     return next(iter(LAST.glob('ham.*')), None) if LAST.is_dir() else None
+
+
+def recalled_model(folder):
+    """Son ham model: sunucuda yoksa sabitlenmiş kayıttan indirilir."""
+    path = last_model()
+    if path is None and record['file']:
+        data, name = download(record['file']), record['name']
+        if name.endswith('.gz'):
+            data, name = gzip.decompress(data), name[:-3]
+        path = folder / ('kayit' + Path(name).suffix)
+        path.write_bytes(data)
+        path = remember(path)
+    return path
 
 
 # ---------------------------------------------------------------- önizleme
@@ -194,7 +317,7 @@ def send_preview(chat, scene, out, sent, folder):
             return animation()
         try:
             animation(reply_markup=json.dumps(markup), caption='Parmakla çevirmek için "3B aç" düğmesine bas.')
-        except RuntimeError:
+        except TelegramError:
             animation()
     except Exception as e:
         app.logger.error('Önizleme hatası %s: %s', type(e).__name__, redact(str(e)))
@@ -209,13 +332,14 @@ def process(chat, kind, file_id, suffix, opts):
                 send(chat, f"Fotoğraf alındı. {opts['mode']} ile model hazırlanıyor, birkaç dakika sürebilir.")
                 image = prepare_image(download(file_id), tmp / 'foto.png')
                 source = remember(generate(image, opts['mode'], opts['quality'], tmp))
+                save_record(source)                     # GPU harcandı: işleme yarıda kalsa da model kaybolmasın
             elif kind == 'model':
                 send(chat, 'Model dosyası alındı, işleniyor. GPU kullanılmıyor.')
                 source = tmp / ('gelen' + suffix)
                 source.write_bytes(download(file_id))
             else:
                 send(chat, 'Son model yeni ayarlarla işleniyor. GPU kullanılmıyor.')
-                source = last_model()
+                source = recalled_model(tmp)
                 if source is None:
                     raise ModelError('Kayıtlı model yok. Önce fotoğraf veya .glb dosyası gönder.')
             out_dir = tmp / 'cikti'
@@ -223,7 +347,7 @@ def process(chat, kind, file_id, suffix, opts):
             scene = {}
             out, notes = convert(source, out_dir, opts['format'], opts['size'], opts['rig'], opts['clip'], scene)
             if kind == 'model':
-                remember(source)                        # ancak açılabildiyse: bozuk dosya son modeli silmesin
+                save_record(remember(source))           # ancak açılabildiyse: bozuk dosya son modeli silmesin
             if kind == 'image' and ENGINES[opts['mode']][2] and 'Doku: yok' in notes:
                 notes.append('Not: Servis bu kez doku döndürmedi.')
             if out.stat().st_size > UPLOAD_LIMIT:
@@ -282,7 +406,7 @@ def choose(key, text):
 def status():
     lines = ['NOVA 3D AI V3', ''] + [f'{LABEL[k]}: {v}' for k, v in settings.items()]
     lines += ['', 'Üretim devam ediyor.' if lock.locked() else 'Fotoğraf gönder, 3B modele çevireyim.']
-    if last_model():
+    if last_model() or record['file']:
         lines.append(f'"{AGAIN}": kayıtlı modeli GPU harcamadan yeni ayarlarla verir.')
     lines.append('.glb, .obj veya .stl dosyası da gönderebilirsin.')
     if not os.getenv('HF_TOKEN'):
@@ -291,11 +415,18 @@ def status():
 
 
 def handle(msg, chat):
+    if msg.get('pinned_message'):
+        return None
+    try:
+        restore()
+    except Exception as e:
+        app.logger.error('Kayıt okunamadı %s: %s', type(e).__name__, redact(str(e)))
     text = msg.get('text', '').replace('✅', '').strip()
     text = ALIASES.get(text, text)
     for key, names in ROWS:
         if text in names:
-            return send(chat, choose(key, text), True)
+            send(chat, choose(key, text), True)
+            return save_record()
     doc = msg.get('document') or {}
     suffix = Path(doc.get('file_name') or '').suffix.lower()
     if msg.get('photo'):

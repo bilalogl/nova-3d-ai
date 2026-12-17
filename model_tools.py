@@ -17,7 +17,8 @@ import numpy as np
 SIZES = {'Mobil': (10_000, 1024), 'Oyun': (30_000, 2048), 'Orijinal': (None, None)}
 # 'Orijinal' seçiliyken bile aşılmayan sınır: 512 MB bellekli sunucu bundan büyük modeli işleyemez.
 MAX_FACES = int(os.getenv('MAX_FACES', '200000'))
-HUMAN_CLIPS = ('Bekleme', 'Yürüme', 'Koşma', 'El sallama', 'Parmaklar', 'Zıplama', 'Dans')
+HUMAN_CLIPS = ('Bekleme', 'Yürüme', 'Koşma', 'El sallama', 'Parmaklar', 'Zıplama', 'Dans',
+               'Kılıç', 'Savunma', 'Darbe', 'Düşme')
 OBJECT_CLIPS = ('Dönme', 'Süzülme', 'Zıplama')
 FPS = 24
 
@@ -691,7 +692,11 @@ def _find_human(s):
         tails.update({n + 'Shoulder': J[n + 'Arm'], n + 'Arm': J[n + 'ForeArm'], n + 'ForeArm': J[n + 'Hand'],
                       n + 'Hand': J[n + 'Tip'], n + 'UpLeg': J[n + 'Leg'], n + 'Leg': J[n + 'Foot'],
                       n + 'Foot': J[n + 'ToeBase'], n + 'ToeBase': J[n + 'ToeTip']})
-    info = dict(H=H, y0=y0, facing=facing, half_w=half_w, crotch=crotch, neck=neck, legs_apart=legs_apart,
+    back = {}                                           # yere düşünce değecek sırt ve baş kalınlığı
+    for name in ('Hips', 'Spine1', 'Head'):
+        m = (np.abs(P[:, 1] - J[name][1]) < 0.025 * H) & (np.abs(P[:, 0] - cx) < 0.06 * H)
+        back[name] = float(np.percentile((J[name][2] - P[m, 2]) * facing, 98)) if m.any() else 0.06 * H
+    info = dict(H=H, y0=y0, back=back, facing=facing, half_w=half_w, crotch=crotch, neck=neck, legs_apart=legs_apart,
                 arms=len(arms), template=template, neck_found=neck_found, fitted=fitted)
     return Rig(names, [None if q is None else names.index(q) for _, q in HUMAN_BONES],
                np.array([J[b] for b in names]), np.array([tails[b] for b in names]), 'İnsan', info=info)
@@ -1279,6 +1284,14 @@ def _human_pose(rig, clip, t):
     air = 0.0
     grip = {1: 0.35, -1: 0.35}                          # 0 açık el, 1 yumruk; dizi ise parmak parmak
 
+    def key(times, *rows):
+        """Anahtar duruşlar arasında yumuşak geçiş; her satır bir sayı ya da açı listesidir."""
+        n = min(int(np.searchsorted(times, t, 'right')) - 1, len(times) - 2)
+        u = float(np.clip((t - times[n]) / (times[n + 1] - times[n]), 0, 1))
+        u = u * u * (3 - 2 * u)
+        a, b = np.asarray(rows[n], float), np.asarray(rows[n + 1], float)
+        return a + (b - a) * u
+
     if clip == 'Bekleme':
         chest[0] = 0.025 * s(tau)
         head[0] = -0.02 * s(tau)
@@ -1331,11 +1344,11 @@ def _human_pose(rig, clip, t):
             grip[k] = [(1 - on) * 0.35 + on * max(a, fist) for a in wave]
         head[0] = 0.12 * on
     elif clip == 'Zıplama':
-        key = np.array([0, .18, .32, .5, .68, .80, 1])
-        crouch = np.interp(t, key, [0, 1, 0, .25, 0, .8, 0])
+        beat = np.array([0, .18, .32, .5, .68, .80, 1])
+        crouch = np.interp(t, beat, [0, 1, 0, .25, 0, .8, 0])
         rise = float(np.clip((t - .32) / .36, 0, 1))
         air = 0.28 * H * 4 * rise * (1 - rise)
-        swingup = np.interp(t, key, [0, -.6, 1.6, 2.0, 1.1, .2, 0])
+        swingup = np.interp(t, beat, [0, -.6, 1.6, 2.0, 1.1, .2, 0])
         for k in (1, -1):
             leg[k][1] = 0.75 * crouch
             knee[k] = 1.45 * crouch
@@ -1343,7 +1356,7 @@ def _human_pose(rig, clip, t):
             arm[k][1] = swingup
             fore[k] = [out * 0.8, swingup + 0.3]
         spine[0] = 0.35 * crouch
-        grip = {k: float(np.interp(t, key, [.35, .95, .5, .05, .3, .6, .35])) for k in (1, -1)}
+        grip = {k: float(np.interp(t, beat, [.35, .95, .5, .05, .3, .6, .35])) for k in (1, -1)}
         head[0] = -0.2 * crouch
     elif clip == 'Dans':
         b = 2 * tau                                     # iki vuruşluk salınım
@@ -1362,6 +1375,71 @@ def _human_pose(rig, clip, t):
         chest[1] = -0.3 * s(tau)
         head[2] = 0.10 * s(tau)
         move[0] = 0.045 * H * s(tau)
+    elif clip == 'Kılıç':                               # sağ elle: gerilme, çapraz vuruş, toparlanma
+        T = (0, .28, .36, .52, .64, 1)
+        guard, wind, cut, low = [.35, .45], [1.15, 1.15], [.15, 1.55], [-.35, .75]
+        arm[-1] = key(T, guard, wind, wind, cut, low, guard)
+        fore[-1] = key(T, [.15, 1.55], [.30, 2.95], [.30, 3.05], [-.15, 1.75], [-.75, .75], [.15, 1.55])
+        arm[1] = key(T, [.35, .35], [.45, .75], [.45, .75], [.55, -.1], [.6, -.35], [.35, .35])
+        fore[1] = key(T, [.05, 1.45], [-.1, 1.75], [-.1, 1.75], [.35, 1.1], [.45, .85], [.05, 1.45])
+        turn = key(T, -.12, -.55, -.6, .35, .55, -.12)
+        hips[1], spine[1], chest[1] = .35 * turn, .3 * turn, .55 * turn
+        spine[0] = key(T, .06, -.06, -.08, .2, .26, .06)
+        head[1] = -.75 * turn
+        leg[1] = [.10, key(T, .34, .22, .22, .62, .66, .34)]
+        leg[-1] = [.12, key(T, -.22, -.34, -.34, -.42, -.46, -.22)]
+        knee = {1: key(T, .42, .3, .3, .75, .8, .42), -1: key(T, .3, .5, .5, .25, .25, .3)}
+        foot = {1: 0.0, -1: key(T, .12, .05, .05, .45, .5, .12)}
+        move[2] = key(T, 0, -.03, -.035, .07, .08, 0) * H
+        grip = {-1: 1.0, 1: .75}
+    elif clip == 'Savunma':                             # iki kol yüzün önünde, ortada darbeyi karşılar
+        T = (0, .2, .42, .5, .64, .82, 1)
+        low, up, hit = [.3, .35], [.25, 1.05], [.2, .85]
+        for k in (1, -1):
+            arm[k] = key(T, low, up, up, hit, up, up, low)
+            fore[k] = key(T, [.05, 1.5], [-.45, 2.5], [-.45, 2.5], [-.5, 2.75], [-.45, 2.5], [-.45, 2.5], [.05, 1.5])
+        arm[-1] = arm[-1] - key(T, [0, 0], [0, .25], [0, .25], [0, .2], [0, .25], [0, .25], [0, 0])
+        sink = key(T, .25, .55, .55, .85, .6, .55, .25)
+        leg = {1: [.12, .30 + .45 * sink], -1: [.14, -.22 + .05 * sink]}
+        knee = {1: .25 + .8 * sink, -1: .2 + .65 * sink}
+        foot[-1] = .25 * sink
+        spine[0] = key(T, .05, .2, .2, .05, .18, .2, .05)
+        chest[1] = key(T, -.1, -.22, -.22, -.3, -.22, -.22, -.1)
+        head[0] = key(T, 0, .15, .15, .28, .16, .15, 0)
+        move[2] = key(T, 0, 0, 0, -.05, -.015, 0, 0) * H
+        grip = {1: .95, -1: .95}
+    elif clip == 'Darbe':                               # göğüsten darbe, geri sendeleme
+        T = (0, .16, .38, .7, 1)
+        chest[0] = key(T, 0, -.34, -.22, .08, 0)
+        chest[1] = key(T, 0, .34, .2, -.05, 0)
+        spine[0] = key(T, 0, -.16, .1, .1, 0)
+        head[0] = key(T, 0, -.42, .12, .1, 0)
+        head[1] = key(T, 0, .25, .1, 0, 0)
+        for k in (1, -1):
+            arm[k] = key(T, [out, 0], [out + .5, .55], [out + .35, .25], [out + .1, .1], [out, 0])
+            fore[k] = key(T, [out * .8, .15], [out + .35, 1.35], [out + .1, 1.0], [out, .4], [out * .8, .15])
+        leg = {1: [.05, key(T, 0, .22, .3, .12, 0)], -1: [.07, key(T, 0, -.12, -.38, -.1, 0)]}
+        knee = {1: key(T, 0, .25, .45, .25, 0), -1: key(T, 0, .35, .25, .2, 0)}
+        foot[-1] = key(T, 0, 0, .3, .1, 0)
+        move[2] = key(T, 0, -.035, -.07, -.03, 0) * H
+        grip = {k: float(key(T, .35, .05, .5, .4, .35)) for k in (1, -1)}
+    elif clip == 'Düşme':                               # darbe, dizlerin çözülmesi, sırtüstü yerde kalma
+        T = (0, .10, .26, .46, .56, .64, 1)
+        hips[0] = key(T, 0, -.10, -.28, -1.25, -1.57, -1.55, -1.55)
+        spine[0] = key(T, 0, -.1, .12, .18, 0, .02, 0)
+        chest[0] = key(T, 0, -.3, .05, .2, -.04, .03, 0)
+        chest[1] = key(T, 0, .22, .1, 0, 0, 0, 0)
+        head[0] = key(T, 0, -.35, .25, .4, -.12, .04, 0)
+        head[1] = key(T, 0, .1, .1, 0, .2, .35, .38)
+        for k in (1, -1):
+            arm[k] = key(T, [out, 0], [.7, .5], [.75, .5], [1.1, .6], [1.0 + .1 * k, -.12], [.95 + .1 * k, -.1], [.95 + .1 * k, -.1])
+            fore[k] = key(T, [out * .8, .15], [.6, 1.2], [.6, 1.2], [1.2, 1.0], [.95, -.05], [.9 - .35 * k, .05], [.9 - .35 * k, .05])
+        # Bacak açıları dünyaya göredir: yatarken öne (pi/2) bakar; sol diz hafif bükük kalır.
+        leg = {1: [.08, key(T, 0, .1, .75, 1.55, 2.0, 1.95, 1.95)], -1: [.14, key(T, 0, -.1, .45, 1.2, 1.6, 1.57, 1.57)]}
+        knee = {1: key(T, 0, .2, 1.35, 1.2, .9, .8, .8), -1: key(T, 0, .3, 1.25, .75, .05, .02, .02)}
+        for k in (1, -1):
+            foot[k] = -key(T, 0, 0, 0, .75, 1.3, 1.25, 1.25) + (.35 if k == 1 else 0) * key(T, 0, 0, 0, .5, 1, 1, 1)
+        grip = {k: float(key(T, .35, .1, .4, .2, .25, .3, .3)) for k in (1, -1)}
 
     def euler(e):
         return _mul(_quat(Y, e[1]), _mul(_quat(X, e[0]), _quat(Z, e[2])))
@@ -1439,11 +1517,18 @@ def _human_pose(rig, clip, t):
         ball = rig.joints[tb].copy()
         ball[1] = i['y0']
         lowest = min(lowest, heel[1], toe[1], (pos[tb] + _rot(G[tb], ball - rig.joints[tb]))[1])
+    if clip == 'Düşme':                                 # yerde sırt, baş, dirsek ve eller de zemine değer
+        for n, thick in i['back'].items():
+            lowest = min(lowest, (pos[ix(n)] + _rot(G[ix(n)], np.array([0, 0, -thick * i['facing']])))[1])
+        for n in ('LeftForeArm', 'RightForeArm', 'LeftHand', 'RightHand'):
+            lowest = min(lowest, pos[ix(n)][1] - 0.025 * H)
+    move[2] *= i['facing']
     move[1] = i['y0'] - lowest + air
     return L, rig.joints[0] + move
 
 
-DURATION = {'Parmaklar': 5.0, 'Bekleme': 3.0, 'Yürüme': 1.1, 'Koşma': 0.7, 'El sallama': 3.2, 'Zıplama': 1.5, 'Dans': 2.0}
+DURATION = {'Parmaklar': 5.0, 'Bekleme': 3.0, 'Yürüme': 1.1, 'Koşma': 0.7, 'El sallama': 3.2, 'Zıplama': 1.5, 'Dans': 2.0,
+            'Kılıç': 1.5, 'Savunma': 1.8, 'Darbe': 0.9, 'Düşme': 3.2}
 
 
 def animate(rig, first):
@@ -1451,7 +1536,7 @@ def animate(rig, first):
     clips = []
     names = HUMAN_CLIPS if rig.kind == 'İnsan' else OBJECT_CLIPS
     if len(rig.info.get('template', ())) == 2:
-        names = [n for n in names if n != 'El sallama']
+        names = [n for n in names if n not in ('El sallama', 'Kılıç', 'Savunma')]
     if not rig.info.get('fingers'):
         names = [n for n in names if n != 'Parmaklar']
     for clip in sorted(names, key=lambda n: n != first):
