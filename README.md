@@ -64,4 +64,4 @@ Gizli anahtarları GitHub'a yükleme.
 
 ## Test durumu
 
-Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Render üzerinde çalışıyor; gerçek GPU ile dokulu ve dokusuz üretim ve "3B aç" sayfası kullanımda görüldü. Doku netleştirme örnek modellerle ve gerçek bir fotoğraf-model çiftiyle denendi, gerçek bir servis dokusuyla henüz denenmedi. Stüdyo sayfası gerçek sunucu kodu ve yazılımsal 3B çizimle denendi, gerçek telefonda henüz denenmedi.
+Sahte Telegram ve sahte Space ile uçtan uca, örnek modellerle görsel olarak test edildi; GLB çıktıları Khronos glTF doğrulayıcısından hatasız geçti. Render üzerinde çalışıyor; gerçek GPU ile dokulu ve dokusuz üretim ve "3B aç" sayfası kullanımda görüldü. Doku netleştirme örnek modellerle ve gerçek bir fotoğraf-model çiftiyle denendi, gerçek bir servis dokusuyla henüz denenmedi. Stüdyo gerçek telefonda kullanıldı; doku netleştirme gerçek modellerde çalıştı. İskelet yerleşimi gerçek iskeletli örnek modellerle ölçülür (kollar yanda, gövdeye yapışık, ceketli, baş eğik pozlar): kol eklemlerinde ortalama sapma boyun %3–5'i.

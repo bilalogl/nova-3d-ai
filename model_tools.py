@@ -433,6 +433,86 @@ class Solid:
         return ids[cKDTree(self.pos[ids]).query(np.atleast_2d(pts))[1]]
 
 
+def _trace_arm(s, side, root, cx, H, length):
+    """Gövdeye yapışık kolu yatay kesitlerle omuzdan aşağı izler.
+
+    Her kesitte o yandaki en dıştaki kalın parça koldur: kesitin x boyunca kalınlık profilinde dışarıdan gelen
+    ilk tepe kolun ortasıdır. Oluk yoksa (kalın ceket) dış yüzeyden bir kol yarıçapı içeri alınır.
+    (noktalar, güven 0..1) döndürür; noktalar omuzdan uca doğrudur.
+    """
+    from scipy import ndimage
+    xs = s.lo[0] + (np.arange(s.grid.shape[0]) + 0.5) * s.h
+    zs = s.lo[2] + (np.arange(s.grid.shape[2]) + 0.5) * s.h
+    lateral = (xs - cx) * side
+    r_arm = max(1.5, 0.032 * H / s.h)                   # tipik kol yarıçapı (voksel)
+    top = int((root[1] - 0.08 * H - s.lo[1]) / s.h)     # omuz başında kol gövdeden ayrılmaz
+    bottom = max(0, int((root[1] - 0.62 * H - s.lo[1]) / s.h))
+    pts, groove, prev, radius = [], 0, None, []
+    for j in range(min(top, s.grid.shape[1] - 1), bottom, -1):
+        sl = s.grid[:, j, :]
+        if not sl.any():
+            break
+        e = ndimage.distance_transform_edt(np.pad(sl, 1))[1:-1, 1:-1]
+        full = e.max(1)
+        prof = full * (lateral > 0.035 * H)
+        cols = np.flatnonzero(prof > 0.5)
+        if not len(cols):
+            break
+        order = cols[np.argsort(-lateral[cols])]         # dıştan içe
+        outer = order[0]
+        found = None
+        walk = [c for c in range(outer, outer - side * 999, -side) if 0 <= c < len(prof) and lateral[c] > 0][:int(2.4 * r_arm) + 2]
+        for a, b in zip(walk[1:-1], walk[2:]):          # dıştan içe ilk belirgin tepe
+            if full[a] >= 1.0 and full[a] >= full[walk[walk.index(a) - 1]] and full[b] < full[a] - 0.6:
+                found = a
+                break
+        if found is not None:
+            groove += 1
+            c = found
+        else:
+            c = walk[min(len(walk) - 1, int(round(r_arm)))]
+        x = xs[c]
+        z = zs[int(np.argmax(e[c]))]
+        radius.append(e[c].max() * s.h)
+        y = s.lo[1] + (j + 0.5) * s.h
+        q = np.array([x, y, z])
+        if prev is not None and np.hypot(*(q - prev)[[0, 2]]) > max(3 * s.h, 0.045 * H):
+            radius.pop()
+            break                                       # el bitti, uyluğa ya da eteğe atladı
+        pts.append(q)
+        prev = q
+        arc = np.linalg.norm(np.diff(np.r_[[root], pts], axis=0), axis=1).sum()
+        if arc > 1.05 * length:
+            break
+    if len(pts) < 4:
+        return None, 0.0, 0.0
+    pts = np.array(pts)
+    if len(pts) >= 5:                                   # voksel basamaklarını yumuşat: yol boyu şişmesin
+        from scipy.ndimage import uniform_filter1d
+        for i in (0, 2):
+            pts[:, i] = uniform_filter1d(pts[:, i], min(7, len(pts) | 1 if len(pts) % 2 else len(pts) - 1), mode='nearest')
+    return pts, min(1.0, groove / len(pts)), float(np.median(radius[:max(3, len(radius) // 3)]))
+
+
+def _along(root, pts, length, marks):
+    """Omuzdan başlayan çizgi üzerinde verilen yay uzunluklarındaki noktalar (sonunda düz uzatır)."""
+    line = np.r_[[root], pts]
+    seg = np.linalg.norm(np.diff(line, axis=0), axis=1)
+    cum = np.r_[0, np.cumsum(seg)]
+    out = []
+    for k in marks:
+        d = k * length
+        if d <= cum[-1]:
+            i = min(int(np.searchsorted(cum, d, 'right')) - 1, len(seg) - 1)
+            u = (d - cum[i]) / max(seg[i], 1e-9)
+            out.append(line[i] + u * (line[i + 1] - line[i]))
+        else:
+            tail = line[-1] - line[max(0, len(line) - 6)]
+            tail = tail / max(np.linalg.norm(tail), 1e-9)
+            out.append(line[-1] + tail * (d - cum[-1]))
+    return out
+
+
 def _find_human(s):
     """İnsan biçimli gövdede eklem yerlerini bulur; uymuyorsa ModelError verir."""
     from scipy import ndimage
@@ -454,11 +534,14 @@ def _find_human(s):
         if c < 2:
             continue
         area = ndimage.sum(sl, lab, range(1, c + 1))
-        mid = np.array([m[0] for m in ndimage.center_of_mass(sl, lab, range(1, c + 1))])
-        mx = s.lo[0] + (mid + 0.5) * s.h - cx
+        mid = np.array(ndimage.center_of_mass(sl, lab, range(1, c + 1)))
+        mx = s.lo[0] + (mid[:, 0] + 0.5) * s.h - cx
         big = area >= 0.12 * area.sum()
         split[k] = (big & (mx < -0.01 * H)).any() and (big & (mx > 0.01 * H)).any() \
             and not (big & (np.abs(mx) <= 0.01 * H)).any()
+        if not split[k] and big.sum() == 2 and (np.abs(mx[big]) < 0.1 * H).all():
+            # Adım atan (önde-arkada) bacaklar: iki kesit ortada ama önden arkaya ayrık.
+            split[k] = np.ptp(mid[big, 1]) * s.h > 0.06 * H
     low = split[int(0.08 * L):int(0.62 * L)]
     crotch, legs_apart = 0.47, False
     if low.mean() > 0.25:
@@ -489,7 +572,14 @@ def _find_human(s):
 
     lab = blob(y < crotch)
     feet = np.unique(lab[(y < 0.06) & (np.abs(P[:, 0] - cx) < 0.3 * H)])
-    leg = np.isin(lab, feet[feet >= 0])
+    feet = feet[feet >= 0]
+    leg = np.isin(lab, feet)
+    two_legs = {}
+    if legs_apart and len(feet) == 2:                   # her bacak ayrı parça: yanı ortalamasına göre
+        a, b = (lab == feet[0]), (lab == feet[1])
+        if min(a.sum(), b.sum()) > 0.25 * max(a.sum(), b.sum()):
+            hi_x = a if P[a, 0].mean() > P[b, 0].mean() else b
+            two_legs = {1: hi_x, -1: b if hi_x is a else a}
 
     # Boyun: orta sütunda, altında ve üstünde daha kalın kesit bulunan en ince yer.
     core = np.abs(P[:, 0] - cx) < 0.13 * H
@@ -516,6 +606,8 @@ def _find_human(s):
 
     trunk = core & ~leg
 
+    seen = {'head': np.zeros(len(P), bool)}
+
     def find_arms(neck):
         """Baş ve bacaklar çıkarılınca gövdeden en uzak uçlar ellerdir."""
         chest_y = crotch + 0.62 * (neck - crotch)
@@ -525,6 +617,7 @@ def _find_human(s):
         head = up == np.bincount(crown).argmax() if len(crown) else np.zeros(len(P), bool)
         if (np.abs(P[head, 0] - cx) > 0.33 * H).any():  # yukarı kalkmış kol başa değiyor
             head &= np.abs(P[:, 0] - cx) < 0.16 * H
+        seen['head'] = head
         body = ~leg & ~head
         if not body.any():
             return {}
@@ -552,7 +645,7 @@ def _find_human(s):
             def ring_center(d, T=T, outer=(P[:, 0] - cx) * side > 0.02 * H):
                 m = (np.abs(T - d) < 1.5 * s.h) & outer
                 return P[m if m.any() else [np.argmin(np.abs(T - d))]].mean(0)
-            arms[side] = dict(tip=P[tip], base=base, pit=ring_center(base - 1.5 * s.h), ring=ring_center)
+            arms[side] = dict(tip=P[tip], base=base, pit=ring_center(base - 1.5 * s.h), ring=ring_center, region=T <= base)
         return arms
 
     # Kalın yakalı/kasklı modelde boyun diye bel seçilebilir. Bu durumda baştan aşağı inerken
@@ -585,12 +678,23 @@ def _find_human(s):
 
     J = {}
     trunk_len = neck - crotch
+    head = seen['head']
+    narrow = trunk & (np.abs(P[:, 0] - cx) < 0.09 * H)  # kollar girmesin
     for name, t in (('Hips', 0.10), ('Spine', 0.36), ('Spine1', 0.62), ('Neck', 0.98)):
         yy = crotch + t * trunk_len
-        J[name] = np.array([cx, y0 + yy * H, slice_center(yy, trunk)[2]])
+        c = slice_center(yy, narrow | (head if name == 'Neck' else False))
+        J[name] = np.array([cx if name == 'Hips' else c[0], y0 + yy * H, c[2]])
     head_y = neck + 0.18 * (1 - neck)
     J['Head'] = np.array([cx, y0 + head_y * H, slice_center(head_y, core)[2]])
     top = np.array([cx, y0 + H, J['Head'][2]])
+    if head.sum() > 20:                                 # eğik baş: boyundan başın ortasına doğru
+        mid = P[head].mean(0)
+        u = mid - J['Neck']
+        if u[1] > 0.02 * H:
+            u /= np.linalg.norm(u)
+            if u[1] > 0.6:                              # en çok ~53° eğim
+                J['Head'] = J['Neck'] + u * (J['Head'][1] - J['Neck'][1]) / u[1]
+                top = J['Head'] + u * (y0 + H - J['Head'][1]) / u[1]
 
     # Yön: ayak ucu bileğin önüne taşar.
     foot = leg & (y < 0.035)
@@ -609,7 +713,11 @@ def _find_human(s):
             half_w.append(np.ptp(P[m, 0]) / 2)
     half_w = float(np.median(half_w)) if half_w else 0.1 * H
     sh_y = y0 + (neck - 0.16 * trunk_len) * H
-    arm_len = 0.44 * H if neck > 0.75 else 0.55 * trunk_len * H
+    # Kol boyu (omuzdan parmak ucuna): gövdenin ~1,1 katı; baş büyüdükçe (çizgi karakter) kısalır.
+    guess = [0.44 - 1.1 * max(0.0, (1 - neck) - 0.13)] if neck > 0.75 else []
+    if legs_apart and 0.38 < crotch < 0.58:
+        guess.append(1.1 * trunk_len)
+    arm_len = float(np.clip(np.mean(guess), 0.3, 0.48)) * H if guess else 0.55 * trunk_len * H
 
     def fit_arm(side):
         q = np.array([c for c in side_comps[side] if crotch + 0.03 < c[0] / L < neck - 0.08])
@@ -628,21 +736,56 @@ def _find_human(s):
         d = -np.array([np.clip(ax, -0.6, 0.6), 1.0, np.clip(az, -0.6, 0.6)])
         return mid, d / np.linalg.norm(d)
     fits = {side: None if side in arms else fit_arm(side) for side in (1, -1)}
-    template, fitted = [], []
+    template, fitted, info_trace, debug_lines = [], [], {}, {}
 
     def shoulder_y(x, side):
-        near = (np.abs(P[:, 0] - x) < 0.02 * H) & (P[:, 1] > sh_y - 0.06 * H) & (P[:, 1] < y0 + (neck + 0.06) * H)
+        near = (np.abs(P[:, 0] - x) < 0.02 * H) & (P[:, 1] > sh_y - 0.06 * H) & (P[:, 1] < y0 + (neck + 0.06) * H) & ~head
         if not near.any():
             return sh_y
         out = ((P[:, 0] - cx) * side > half_w) & (np.abs(P[:, 1] - (sh_y - 0.08 * H)) < 1.5 * s.h)     # üst kol kesiti
         thick = np.ptp(P[out, 2]) / 2 if out.sum() > 8 else 0.045 * H
         return float(np.clip(P[near, 1].max() - np.clip(thick, 0.03 * H, 0.075 * H), sh_y - 0.04 * H, sh_y + 0.07 * H))
+    traced = {}
+    for side in (1, -1):
+        tip = arms[side]['tip'] if side in arms else None
+        if tip is not None and tip[1] > sh_y - 0.2 * H:
+            continue                                    # kalkık ya da yana açık kol: uç bulma yeterli
+        root = np.array([cx + side * 0.75 * half_w, sh_y, J['Spine1'][2]])
+        line, sure, rad = _trace_arm(s, side, root, cx, H, arm_len)
+        if line is None:
+            continue
+        if tip is not None:                             # sarkan kol: iz elin ucuna varmalı
+            if np.linalg.norm(line[-1] - tip) > 0.12 * H or len(line) * s.h < 0.15 * H:
+                continue
+            region = arms[side]['region']                # iz, uçtan bulunan kolun içinden geçmeli
+            ys = P[region, 1]
+            mine = line[(line[:, 1] > ys.min()) & (line[:, 1] < ys.max())]
+            if len(mine) >= 3 and region[s.nearest(mine)].mean() < 0.6:
+                continue
+            if tip[1] < line[-1][1]:
+                line = np.r_[line, [tip]]
+        up_arm = line[:max(4, len(line) // 4)]
+        d = up_arm[0] - up_arm[-1]
+        d = d / d[1] if d[1] > 1e-9 else np.array([0, 1.0, 0])
+        d[0] = np.clip(d[0], -0.5, 0.5)
+        d[2] = np.clip(d[2], -0.5, 0.5)
+        root = line[0] + d * (sh_y - line[0][1])        # omuz hizası tahmini bu modellerde en isabetlisi
+        if abs(root[0] - cx) < 0.5 * half_w:
+            root[0] = cx + side * 0.5 * half_w
+        traced[side] = (root, line, arm_len)              # izin bittiği yer (bilek mi parmak ucu mu) güvenilmez
+        info_trace[side] = round(sure, 2)
+        debug_lines[side] = line
+    chains = {}
     for side, name in ((int(facing), 'Left'), (-int(facing), 'Right')):
         src = arms.get(side)
         mirror = False
-        if src is None and -side in arms and fits[side] is None:
+        if src is None and -side in arms and fits[side] is None and traced.get(side) is None:
             src, mirror = arms[-side], True
-        if src:
+        if traced.get(side) is not None:                # sarkan ya da gövdeye yapışık kol: kesitlerle izlendi
+            root, line, length = traced[side]
+            fitted.append(name)
+            pts = [root] + _along(root, line, length, (0.42, 0.755, 1.0))
+        elif src:
             pit, tip_p = src['pit'].copy(), src['tip'].copy()
             # Omuz eklemi: kol kökünden biraz içeride, omuz yüksekliğinde.
             inner = np.array([cx + np.sign(pit[0] - cx) * 0.75 * half_w, sh_y, J['Spine1'][2]])
@@ -673,10 +816,22 @@ def _find_human(s):
             template.append(name)
             x = cx + side * min(half_w * 0.95, 0.13 * H)
             pts = [np.array([x, sh_y - k * arm_len, J['Spine1'][2]]) for k in (0, 0.42, 0.755, 1.0)]
+        chains[side] = pts
+    # Kollar eşit uzunluktadır: biri ucundan bulunduysa izlenen öbür kolun eklemleri ona göre dizilir.
+    for side in (1, -1):
+        other = chains.get(-side)
+        if traced.get(side) is not None and -side in arms and traced.get(-side) is None and other is not None:
+            root, line, _ = traced[side]
+            length = float(sum(np.linalg.norm(b - a) for a, b in zip(other[:-1], other[1:])))
+            chains[side] = [root] + _along(root, line, length, (0.42, 0.755, 1.0))
+    for side, name in ((int(facing), 'Left'), (-int(facing), 'Right')):
+        pts = chains[side]
         J[name + 'Shoulder'] = np.array([cx + side * 0.25 * abs(pts[0][0] - cx), pts[0][1], J['Spine1'][2]])
         J[name + 'Arm'], J[name + 'ForeArm'], J[name + 'Hand'], J[name + 'Tip'] = pts
 
         m = (leg if leg.any() else trunk) & ((P[:, 0] - cx) * side > 0)
+        if two_legs:
+            m = two_legs[side]
         hip = slice_center(crotch - 0.03, m)
         ankle = slice_center(0.055, m)
         knee = slice_center(0.5 * (crotch + 0.055), m)
@@ -697,6 +852,9 @@ def _find_human(s):
 
     if not legs_apart and not (len(arms) == 2 and neck_found):
         raise ModelError('kol ve bacaklar ayırt edilemedi')
+    chest = trunk & (y > crotch + 0.45 * trunk_len) & (y < crotch + 0.7 * trunk_len)
+    if chest.sum() > 20 and np.ptp(P[chest, 2]) > 1.7 * np.ptp(P[chest, 0]):
+        raise ModelError('model yana dönük duruyor')
     names = [b for b, _ in HUMAN_BONES]
     tails = {'Hips': J['Spine'], 'Spine': J['Spine1'], 'Spine1': J['Neck'], 'Neck': J['Head'], 'Head': top}
     for n in ('Left', 'Right'):
@@ -708,7 +866,7 @@ def _find_human(s):
         m = (np.abs(P[:, 1] - J[name][1]) < 0.025 * H) & (np.abs(P[:, 0] - cx) < 0.06 * H)
         back[name] = float(np.percentile((J[name][2] - P[m, 2]) * facing, 98)) if m.any() else 0.06 * H
     info = dict(H=H, y0=y0, back=back, facing=facing, half_w=half_w, crotch=crotch, neck=neck, legs_apart=legs_apart,
-                arms=len(arms), template=template, neck_found=neck_found, fitted=fitted)
+                arms=len(arms), template=template, neck_found=neck_found, fitted=fitted, traced=info_trace, lines=debug_lines, sh_y=sh_y)
     return Rig(names, [None if q is None else names.index(q) for _, q in HUMAN_BONES],
                np.array([J[b] for b in names]), np.array([tails[b] for b in names]), 'İnsan', info=info)
 
@@ -861,7 +1019,8 @@ def _zones(s, rig, segs):
         d_side[q] = cKDTree(arm_seg[q]).query(s.pos)[0]
         leg = cKDTree(np.concatenate([segs[ix(q + 'UpLeg')], segs[ix(q + 'Leg')]])).query(s.pos)[0]
         r_leg = abs(rig.joints[ix(q + 'UpLeg')][0] - rig.joints[0][0])
-        src |= (d_side[q] < thick) & (d_side[q] < d_rest) & (leg > 1.1 * r_leg)
+        # Uyluğa değen el de koldandır: kol kemiğine bacaktan belirgin yakın olan her şey kol tohumudur.
+        src |= (d_side[q] < thick) & (d_side[q] < d_rest) & ((leg > 1.1 * r_leg) | (d_side[q] < 0.5 * leg))
     dst = (d_rest < 2 * thick) & ~src & (d_rest < np.min([d_side[q] for q in sides], axis=0))
     if not src.any() or not dst.any():
         info['template'].extend(sides)
@@ -889,12 +1048,28 @@ def _zones(s, rig, segs):
         mine = on & (near == k)
         hand = segs[ix(q + 'Hand')]
         dh, vh = tree.query(hand[:int(0.6 * len(hand)) + 1])
-        if not mine.any() or mine[vh[dh < 1.5 * s.h]].mean() < 0.5:
+        if mine.sum() > 1:                              # yalnızca kolun kendisine bağlı parça: kırıntılar gövdede kalsın
+            from scipy.sparse.csgraph import connected_components
+            ids = np.flatnonzero(mine)
+            lab = connected_components(s.graph[ids][:, ids], directed=False)[1]
+            seed = np.isin(ids, np.flatnonzero(src & (d_side[q] < thick)))
+            keep = np.unique(lab[seed]) if seed.any() else [np.bincount(lab).argmax()]
+            sizes = np.bincount(lab)
+            keep = [c for c in keep if sizes[c] >= 0.1 * sizes.max()]
+            mine[ids[~np.isin(lab, keep)]] = False
+        if (dh < 1.5 * s.h).sum() < 3:                  # el kemiği gövdenin dışından geçiyor: ön kolun ucuna bak
+            fore = segs[ix(q + 'ForeArm')]
+            dh, vh = tree.query(np.r_[fore[int(0.6 * len(fore)):], hand[:int(0.6 * len(hand)) + 1]])
+        if not mine.any() or (dh < 1.5 * s.h).sum() == 0 or mine[vh[dh < 1.5 * s.h]].mean() < 0.5:
             info['template'].append(q)                  # el bacağa gömülü: kolu ayırma, gövdeyle oynat
             continue
-        z[mine] = 1 if q == 'Left' else 2
         length = sum(np.linalg.norm(rig.tails[ix(q + e)] - rig.joints[ix(q + e)]) for e in ('Arm', 'ForeArm', 'Hand'))
         radius = np.sqrt(mine.sum() * s.h ** 3 / (np.pi * length))
+        info.setdefault('arm_radius', {})[q] = round(float(radius / H), 4)
+        if radius < 0.0145 * H:                         # kol gövdeye gömülü, dışarıda yalnız el var: ayırırsak el kopar
+            info['template'].append(q)
+            continue
+        z[mine] = 1 if q == 'Left' else 2
         up = segs[ix(q + 'Arm')]
         gate |= cKDTree(up[:max(1, int(0.55 * len(up)))]).query(s.pos)[0] < GATE * radius + 2 * s.h
     return z, gate
