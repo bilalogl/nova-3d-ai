@@ -871,7 +871,7 @@ def _find_human(s):
                np.array([J[b] for b in names]), np.array([tails[b] for b in names]), 'İnsan', info=info)
 
 
-CORE, GATE, SMOOTH = 0.5, 2.4, 8        # gövde çekirdeği, omuz geçidi, ağırlık yumuşatma
+CORE, GATE, SMOOTH = 0.5, 1.8, 8        # gövde çekirdeği, omuz geçidi, ağırlık yumuşatma
 
 
 def _bind(parts, s, rig):
@@ -976,7 +976,14 @@ def _bind(parts, s, rig):
         for c in range(i.shape[1]):
             vw += w[i[:, c]] * k[:, c:c + 1].astype(np.float32)
         weld = _weld(p.v, s.h * 1e-4)
+        fw = weld[p.f]
+        ek = np.sort(np.c_[fw[:, [0, 1]], fw[:, [1, 2]], fw[:, [2, 0]]].reshape(-1, 2), 1)
+        ek, cnt = np.unique(ek[:, 0] * (weld.max() + 1) + ek[:, 1], return_counts=True)
+        holes = ek[cnt == 1]                            # modelde zaten var olan açık kenarlar
+        n0 = len(p.v)
         weld, vw = _tear(p, weld, vw, z[near], gate[near], apart)
+        if len(p.v) > n0:
+            weld, vw = _patch(p, weld, vw, holes)
         n = weld.max() + 1
         f = weld[p.f]
         M = csr_matrix((np.ones(6 * len(f), np.float32), (f[:, [0, 1, 2, 1, 2, 0]].ravel(), f[:, [1, 2, 0, 0, 1, 2]].ravel())), (n, n))
@@ -1071,7 +1078,12 @@ def _zones(s, rig, segs):
             continue
         z[mine] = 1 if q == 'Left' else 2
         up = segs[ix(q + 'Arm')]
-        gate |= cKDTree(up[:max(1, int(0.55 * len(up)))]).query(s.pos)[0] < GATE * radius + 2 * s.h
+        # Geçit omzun çevresiyle sınırlı: gövdeye yakın sarkan kalın kolda dirseğe inerse kol kalkınca gövdenin
+        # yanı da peşinden gelir ve kalçaya kadar perde gibi gerilir.
+        shoulder = rig.joints[ix(q + 'Arm')]
+        upper = np.linalg.norm(rig.tails[ix(q + 'Arm')] - shoulder)
+        gate |= (cKDTree(up[:max(1, int(0.55 * len(up)))]).query(s.pos)[0] < GATE * radius + 2 * s.h) \
+            & (np.linalg.norm(s.pos - shoulder, axis=1) < 0.5 * upper + 1.0 * radius)
     return z, gate
 
 
@@ -1105,6 +1117,60 @@ def _tear(p, weld, vw, zone, gate, apart):
     p.uv = None if p.uv is None else np.concatenate([p.uv, p.uv[old[first]]])
     p.color = None if p.color is None else np.concatenate([p.color, p.color[old[first]]])
     p.material['doubleSided'] = True
+    return weld, vw
+
+
+def _patch(p, weld, vw, before):
+    """Ayırma sonrası açılan delikleri (el uyluktan kalkınca kalan iz) düz yamayla kapatır.
+
+    before: ayırmadan önceki kaynaklı açık kenarlar (zaten var olan delikler dokunulmaz).
+    Yama dinlenme duruşunda öbür uzvun içinde kalır, görünmez; uzuv ayrılınca deliği örter.
+    """
+    f = weld[p.f]
+    e = np.c_[f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]].reshape(-1, 2)
+    key = np.sort(e, 1)
+    _, inv, cnt = np.unique(key[:, 0] * (weld.max() + 1) + key[:, 1], return_inverse=True, return_counts=True)
+    open_ = cnt[inv] == 1
+    k = key[:, 0] * (weld.max() + 1) + key[:, 1]
+    open_ &= ~np.isin(k, before)
+    if not open_.any():
+        return weld, vw
+    face = np.repeat(np.arange(len(p.f)), 3)[open_]
+    corner = np.tile([0, 1, 2], len(p.f))[open_]
+    a, b = p.f[face, corner], p.f[face, (corner + 1) % 3]  # yüzün kendi yönünde kenar
+    nxt = {}
+    for x, y in zip(weld[a], range(len(a))):
+        nxt.setdefault(x, []).append(y)
+    used = np.zeros(len(a), bool)
+    new_v, new_f, new_w = [], [], []
+    for start in range(len(a)):
+        if used[start]:
+            continue
+        loop, cur = [], start
+        while cur is not None and not used[cur]:
+            used[cur] = True
+            loop.append(cur)
+            cands = [c for c in nxt.get(weld[b[cur]], []) if not used[c]]
+            cur = cands[0] if cands else None
+        if len(loop) < 3 or weld[b[loop[-1]]] != weld[a[loop[0]]] or len(loop) > 400:
+            continue                                    # kapanmayan ya da çok büyük halka: dokunma
+        ids = a[loop]
+        c = len(p.v) + len(new_v)
+        new_v.append(p.v[ids].mean(0))
+        new_w.append(vw[ids].mean(0))
+        nearest = ids[np.argmin(np.linalg.norm(p.v[ids] - new_v[-1], axis=1))]
+        new_f += [[b[i], a[i], c] for i in loop]        # kenar ters yönde: yüzey yönü korunur
+        new_v[-1] = (new_v[-1], nearest)
+    if not new_f:
+        return weld, vw
+    pos = np.array([q for q, _ in new_v])
+    src = np.array([n for _, n in new_v])
+    p.v = np.concatenate([p.v, pos])
+    p.f = np.concatenate([p.f, np.array(new_f, p.f.dtype)])
+    p.uv = None if p.uv is None else np.concatenate([p.uv, p.uv[src]])
+    p.color = None if p.color is None else np.concatenate([p.color, p.color[src]])
+    weld = np.r_[weld, weld.max() + 1 + np.arange(len(pos))]
+    vw = np.concatenate([vw, np.array(new_w, vw.dtype)])
     return weld, vw
 
 
@@ -1534,14 +1600,14 @@ def _human_pose(rig, clip, t):
         crouch = np.interp(t, beat, [0, 1, 0, .25, 0, .8, 0])
         rise = float(np.clip((t - .32) / .36, 0, 1))
         air = 0.28 * H * 4 * rise * (1 - rise)
-        swingup = np.interp(t, beat, [0, -.6, 1.6, 2.0, 1.1, .2, 0])
+        swingup = np.interp(t, beat, [0, -.5, 1.3, 1.6, .9, .15, 0])   # baş üstüne değil: omuz yırtılmasın
         for k in (1, -1):
-            leg[k][1] = 0.75 * crouch
-            knee[k] = 1.45 * crouch
+            leg[k][1] = 0.62 * crouch
+            knee[k] = 1.2 * crouch
             foot[k] = 0.5 * np.interp(t, [.28, .36, .6, .68], [0, 1, 1, 0])
             arm[k][1] = swingup
             fore[k] = [out * 0.8, swingup + 0.3]
-        spine[0] = 0.35 * crouch
+        spine[0] = 0.3 * crouch
         grip = {k: float(np.interp(t, beat, [.35, .95, .5, .05, .3, .6, .35])) for k in (1, -1)}
         head[0] = -0.2 * crouch
     elif clip == 'Dans':
