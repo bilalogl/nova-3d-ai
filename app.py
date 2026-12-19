@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl
 import requests
 from flask import Flask, abort, jsonify, request, send_file
 
-from engines import ALIASES, ENGINES, MODEL_EXT, WAIT, generate
+from engines import ALIASES, ENGINES, FAL_PRICE, MODEL_EXT, PAID, WAIT, fal_ready, generate
 from enhance import improve
 from model_tools import HUMAN_CLIPS, OBJECT_CLIPS, ModelError, convert, load, write_glb
 from preview import render
@@ -45,7 +45,7 @@ app.config['MAX_CONTENT_LENGTH'] = 25 * 1024 * 1024
 settings = {'mode': 'TRELLIS', 'quality': 'Orta', 'format': 'GLB', 'size': 'Oyun',
             'rig': 'Kemiksiz', 'clip': 'Durağan'}
 MODES = tuple(ENGINES)
-ROWS = [('mode', MODES[:3]), ('mode', MODES[3:]),
+ROWS = [('mode', MODES[:3]), ('mode', MODES[3:6]), ('mode', MODES[6:]),
         ('quality', ('Düşük', 'Orta', 'Yüksek')),
         ('format', ('GLB', 'OBJ', 'STL')),
         ('size', ('Mobil', 'Oyun', 'Orijinal')),
@@ -91,7 +91,7 @@ def send(chat, text, menu=False):
 
 
 def redact(s):
-    for key in ('BOT_TOKEN', 'HF_TOKEN', 'WEBHOOK_SECRET'):
+    for key in ('BOT_TOKEN', 'HF_TOKEN', 'WEBHOOK_SECRET', 'FAL_KEY'):
         value = os.getenv(key)
         if value:
             s = s.replace(value, '[gizli]')
@@ -114,6 +114,8 @@ def explain(e, mode=''):
             msg += ' "Hunyuan Mini" ve "Dokusuz" daha az süre ister, onları şimdi deneyebilirsin.'
         if not os.getenv('HF_TOKEN'):
             msg += ' HF_TOKEN tanımlı değil; Hugging Face hesabı anahtarı eklersen günlük kota artar.'
+        if not fal_ready():
+            msg += f' Beklememek için Render ayarlarına fal.ai anahtarı (FAL_KEY) eklersen bot kota bitince fal.ai ile üretir (model başı yaklaşık {FAL_PRICE}).'
         return msg
     if isinstance(e, TimeoutError):
         return f'Üretim {WAIT // 60} dakikada bitmedi. GPU sırası yoğun olabilir, daha sonra tekrar dene.'
@@ -388,6 +390,44 @@ def polish(source, image, folder):
     return (target if changed else source), changed, notes
 
 
+rest = {'until': 0.0}                    # ücretsiz kota doldu: bir süre doğrudan fal.ai'ye git, boşuna bağlanma
+
+
+def quota_rest(e):
+    low = str(e).lower()
+    if 'quota' not in low:
+        return
+    left = re.search(r'try again in ((?:\d+:)*\d+)', low)
+    wait = 0
+    for part in (left.group(1).split(':') if left else ['3600']):
+        wait = wait * 60 + int(part)
+    rest['until'] = time.time() + min(wait, 3600)    # kotanın bir kısmı erken dönebilir: en çok bir saat atla
+
+
+def build(image, opts, tmp, step):
+    """Seçilen türle üretir. Ücretsiz servis olmazsa ve fal.ai anahtarı varsa fal.ai ile üretir.
+    (model yolu, kullanılan tür, not listesi) döner."""
+    mode = opts['mode']
+    if mode != PAID and fal_ready() and time.time() < rest['until']:
+        why = 'Bedava GPU kotası dolu.'
+    else:
+        try:
+            return generate(image, mode, opts['quality'], tmp), mode, []
+        except Exception as e:
+            if mode == PAID or not fal_ready():
+                raise
+            app.logger.warning('Ücretsiz üretim olmadı, fal.ai deneniyor %s: %s', type(e).__name__, redact(str(e)))
+            quota_rest(e)
+            why = 'Bedava GPU kotası doldu.' if 'quota' in str(e).lower() else f'{mode} şu an çalışmadı.'
+    step(f'{PAID} ile üretiliyor', f'{why} fal.ai ile üretiyorum, model başı yaklaşık {FAL_PRICE}.')
+    try:
+        path = generate(image, PAID, opts['quality'], tmp)
+    except Exception as e:
+        app.logger.error('fal.ai hatası %s: %s', type(e).__name__, redact(str(e)))
+        raise ModelError(f'{why} fal.ai ile de olmadı: {explain(e, PAID)}')
+    return path, PAID, [f'Not: {mode} yerine fal.ai ile üretildi (yaklaşık {FAL_PRICE}).']
+
+
 def process(chat, kind, file_id, suffix, opts, photo=None, studio=False):
     """kind: 'image' (GPU ile üret), 'model' (gönderilen dosyayı işle), 'last' (son modeli yeniden işle),
     'repair' (son modelin dokusunu gönderilen fotoğrafla düzelt), 'send' (stüdyodaki modeli sohbete gönder).
@@ -406,15 +446,17 @@ def process(chat, kind, file_id, suffix, opts, photo=None, studio=False):
                 step('Model üretiliyor, birkaç dakika sürebilir',
                      f"Fotoğraf alındı. {opts['mode']} ile model hazırlanıyor, birkaç dakika sürebilir.")
                 image = prepare_image(photo or download(file_id), tmp / 'foto.png')
-                source = remember(generate(image, opts['mode'], opts['quality'], tmp))
+                fresh, made_by, paid = build(image, opts, tmp, step)
+                source = remember(fresh)
                 step('Model kaydediliyor')
                 save_record(source)                     # GPU harcandı: işleme yarıda kalsa da model kaybolmasın
-                if ENGINES[opts['mode']][2]:
+                if ENGINES[made_by][2]:
                     step('Doku fotoğrafla netleştiriliyor')
                     better, changed, extra = polish(source, image, tmp)
                     if changed:
                         source = remember(better)
                         save_record(source)
+                extra = paid + extra
             elif kind == 'model':
                 step('Model işleniyor', 'Model dosyası alındı, işleniyor. GPU kullanılmıyor.')
                 source = tmp / ('gelen' + suffix)
@@ -450,7 +492,7 @@ def process(chat, kind, file_id, suffix, opts, photo=None, studio=False):
                 notes += extra
                 if kind == 'model':
                     save_record(remember(source))       # ancak açılabildiyse: bozuk dosya son modeli silmesin
-                if kind == 'image' and ENGINES[opts['mode']][2] and 'Doku: yok' in notes:
+                if kind == 'image' and ENGINES[made_by][2] and 'Doku: yok' in notes:
                     notes.append('Not: Servis bu kez doku döndürmedi.')
                 if out.suffix == '.glb':
                     keep_made(out, opts, notes)
@@ -552,6 +594,10 @@ def status():
     lines.append('.glb, .obj veya .stl dosyası da gönderebilirsin.')
     if not os.getenv('HF_TOKEN'):
         lines.append('Uyarı: HF_TOKEN tanımlı değil, GPU kotası çok düşük olur.')
+    if fal_ready():
+        lines.append(f'fal.ai bağlı: ücretsiz kota bitince model fal.ai ile üretilir (model başı yaklaşık {FAL_PRICE}).')
+    else:
+        lines.append('fal.ai bağlı değil: kota bitince beklemek gerekir.')
     return '\n'.join(lines)
 
 

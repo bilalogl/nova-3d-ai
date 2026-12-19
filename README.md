@@ -24,6 +24,8 @@ Telegram webhook'u aynı kalır, yeniden kaydetmek gerekmez.
 | `HF_FAST_SPACE` | İsteğe bağlı, varsayılan `trellis-community/TRELLIS` |
 | `HF_API_NAME`, `HF_ARGS_JSON`, `HF_SHAPE_ARGS_JSON` | Artık okunmuyor, silmesen de olur |
 | `HF_EXTRA_ARGS` | Hunyuan türleri için ince ayar, ör. `{"guidance_scale": 7.5}` |
+| `FAL_KEY` | İsteğe bağlı, ücretli: fal.ai > Dashboard > API Keys. Varsa ücretsiz kota bitince model fal.ai ile üretilir (TRELLIS, model başı yaklaşık 0,02 $). Anahtarı yalnızca Render ayarlarına kendin gir |
+| `FAL_MODEL`, `FAL_EXTRA_ARGS` | İsteğe bağlı: fal.ai modeli (varsayılan `fal-ai/trellis`) ve ek parametreler |
 | `PUBLIC_URL` | Yalnızca Render dışında: "3B aç" sayfasının https adresi |
 | `MAX_FACES` | "Orijinal" boyutta üst sınır, varsayılan 200000 (512 MB bellek için) |
 
@@ -41,6 +43,9 @@ Gizli anahtarları GitHub'a yükleme.
 | TripoSG | Var | 60 + 90 + 120 sn, üç adım | Ayrı şekil ve doku adımı |
 | Hunyuan Mini | Var | 60 sn | En hızlı deneme |
 | Dokusuz | Yok | 60 sn | Yalnızca şekil, 3B baskı |
+| fal TRELLIS | Var | Kota yok, ücretli (~0,02 $) | Beklemeden üretim; `FAL_KEY` gerekir |
+
+`FAL_KEY` tanımlıysa diğer türlerde ücretsiz servis olmayınca (kota dolu, GPU yok, servis kapalı) bot aynı fotoğrafı kendiliğinden fal.ai ile üretir ve bunu mesajda söyler. Kota dolduğunda en çok bir saat boyunca Hugging Face'e hiç bağlanmadan doğrudan fal.ai'ye gider.
 
 - **Düşük / Orta / Yüksek**, **GLB / OBJ / STL**
 - **Boyut:** Mobil (10 bin üçgen, 1024 px doku), Oyun (30 bin, 2048 px), Orijinal
